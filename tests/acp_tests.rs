@@ -129,6 +129,9 @@ E1123 02:37:01.882136 232 errorreport.go:282] generating and executing: PERMISSI
             .any(|l| l.url == "https://support.google.com/accounts?p=al_alert")
     );
 
+    let truncated_links = extract_verification_links_with_fallback(&log_path, turn_offset, 99_999);
+    assert!(truncated_links[0].url.contains("LATEST_CACHED"));
+
     let _ = fs::remove_dir_all(&dir);
 }
 

@@ -353,8 +353,8 @@ impl AcpClient {
         {
             std::fs::create_dir_all(parent)?;
         }
-        self.log_start_offset
-            .store(file_len_or_zero(&cfg.acp_log_file), Ordering::Relaxed);
+        let _ = std::fs::File::create(&cfg.acp_log_file);
+        self.log_start_offset.store(0, Ordering::Relaxed);
 
         let mut cmd = Command::new(&cfg.binary);
         cmd.arg("acp");

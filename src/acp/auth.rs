@@ -187,10 +187,20 @@ pub fn extract_verification_links_with_fallback(
     process_start_offset: u64,
 ) -> Vec<VerificationLink> {
     let primary = extract_verification_links_from_log(log_path, turn_offset);
-    if !primary.is_empty() || process_start_offset >= turn_offset {
+    if !primary.is_empty() {
         return primary;
     }
-    extract_verification_links_from_log(log_path, process_start_offset)
+    let current_len = file_len_or_zero(log_path);
+    let effective_proc = if current_len < process_start_offset || turn_offset < process_start_offset
+    {
+        0
+    } else {
+        process_start_offset
+    };
+    if effective_proc >= turn_offset {
+        return primary;
+    }
+    extract_verification_links_from_log(log_path, effective_proc)
 }
 
 pub fn parse_verification_links_from_log_text(text: &str) -> Vec<VerificationLink> {
