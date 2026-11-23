@@ -1,0 +1,18 @@
+[Unit]
+Description=Antigravity CLI (agy) 1:1 Telegram Remote Bridge
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=/data/config/agy-tg/env
+ExecStart=/data/home/.local/bin/agy-tg run --config /data/config/agy-tg/config.toml
+WorkingDirectory=/data/workspace
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=15
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target

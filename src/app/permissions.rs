@@ -1,0 +1,253 @@
+use crate::acp::client::AcpClient;
+use crate::acp::protocol::{PermissionOption, PermissionOutcome, RequestPermissionParams};
+use crate::markdown::escape_html;
+use crate::storage::Storage;
+use crate::telegram::api::TelegramApi;
+use crate::telegram::types::{
+    EditMessageTextParams, InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions,
+    SendMessageParams,
+};
+use serde_json::Value;
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use tokio::sync::Mutex;
+use tokio::time::Duration;
+
+#[derive(Debug, Clone)]
+struct PendingPermission {
+    rpc_id: Value,
+    session_id: String,
+    chat_id: i64,
+    message_id: i64,
+    options: Vec<PermissionOption>,
+}
+
+pub struct PermissionBroker {
+    next_token: AtomicU64,
+    pending: Arc<Mutex<HashMap<String, PendingPermission>>>,
+}
+
+impl PermissionBroker {
+    pub fn new() -> Self {
+        Self {
+            next_token: AtomicU64::new(1),
+            pending: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn present_request(
+        self: &Arc<Self>,
+        tg: Arc<dyn TelegramApi>,
+        acp: Arc<AcpClient>,
+        rpc_id: Value,
+        params: RequestPermissionParams,
+        chat_id: i64,
+        thread_id: Option<i64>,
+        timeout_secs: u64,
+    ) {
+        let token = format!("p{}", self.next_token.fetch_add(1, Ordering::SeqCst));
+        let title = if params.tool_call.title.is_empty() {
+            params.tool_call.kind.clone()
+        } else {
+            params.tool_call.title.clone()
+        };
+        let input_preview = params
+            .tool_call
+            .raw_input
+            .as_ref()
+            .and_then(|v| serde_json::to_string_pretty(v).ok())
+            .unwrap_or_default();
+        let clipped: String = input_preview.chars().take(700).collect();
+        let body = if clipped.is_empty() {
+            format!(
+                "🔐 <b>Permission Required</b>\n<b>Action:</b> {}",
+                escape_html(&title)
+            )
+        } else {
+            format!(
+                "🔐 <b>Permission Required</b>\n<b>Action:</b> {}\n<pre>{}</pre>",
+                escape_html(&title),
+                escape_html(&clipped)
+            )
+        };
+
+        let mut rows = Vec::new();
+        let mut cur_row = Vec::new();
+        for opt in &params.options {
+            let icon = if opt.kind.contains("reject") || opt.kind.contains("deny") {
+                "❌"
+            } else if opt.kind.contains("always") {
+                "⚡"
+            } else {
+                "✅"
+            };
+            cur_row.push(InlineKeyboardButton::callback(
+                format!("{icon} {}", opt.name),
+                format!("cb:perm:{token}:{}", opt.option_id),
+            ));
+            if cur_row.len() == 2 {
+                rows.push(std::mem::take(&mut cur_row));
+            }
+        }
+        if !cur_row.is_empty() {
+            rows.push(cur_row);
+        }
+        if rows.is_empty() {
+            rows.push(vec![
+                InlineKeyboardButton::callback("✅ Allow", format!("cb:perm:{token}:allow")),
+                InlineKeyboardButton::callback("❌ Deny", format!("cb:perm:{token}:deny")),
+            ]);
+        }
+
+        let sent = tg
+            .send_message(SendMessageParams {
+                chat_id,
+                message_thread_id: thread_id,
+                reply_to_message_id: None,
+                text: body,
+                parse_mode: Some("HTML".to_owned()),
+                link_preview_options: Some(LinkPreviewOptions { is_disabled: true }),
+                reply_markup: Some(InlineKeyboardMarkup {
+                    inline_keyboard: rows,
+                }),
+            })
+            .await;
+
+        let Ok(msg) = sent else {
+            let _ = acp
+                .respond_permission(rpc_id, PermissionOutcome::Cancelled)
+                .await;
+            return;
+        };
+
+        self.pending.lock().await.insert(
+            token.clone(),
+            PendingPermission {
+                rpc_id,
+                session_id: params.session_id,
+                chat_id,
+                message_id: msg.message_id,
+                options: params.options,
+            },
+        );
+
+        let broker = Arc::clone(self);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(timeout_secs.max(30))).await;
+            let expired = broker.pending.lock().await.remove(&token);
+            if let Some(item) = expired {
+                let _ = acp
+                    .respond_permission(item.rpc_id, PermissionOutcome::Cancelled)
+                    .await;
+                let _ = tg
+                    .edit_message_text(EditMessageTextParams {
+                        chat_id: item.chat_id,
+                        message_id: item.message_id,
+                        text: "⏱ <b>Permission request timed out (cancelled).</b>".to_owned(),
+                        parse_mode: Some("HTML".to_owned()),
+                        link_preview_options: Some(LinkPreviewOptions { is_disabled: true }),
+                        reply_markup: None,
+                    })
+                    .await;
+            }
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn handle_callback(
+        &self,
+        tg: &dyn TelegramApi,
+        acp: &AcpClient,
+        storage: &Storage,
+        token: &str,
+        option_id: &str,
+        user_id: i64,
+    ) -> Result<&'static str, crate::error::AppError> {
+        let entry = self.pending.lock().await.remove(token);
+        let Some(item) = entry else {
+            return Ok("Permission request expired or already handled.");
+        };
+
+        let chosen_label = item
+            .options
+            .iter()
+            .find(|o| o.option_id == option_id)
+            .map(|o| o.name.clone())
+            .unwrap_or_else(|| option_id.to_owned());
+
+        let outcome = if option_id == "cancel" {
+            PermissionOutcome::Cancelled
+        } else {
+            PermissionOutcome::Selected {
+                option_id: option_id.to_owned(),
+            }
+        };
+        acp.respond_permission(item.rpc_id, outcome).await?;
+        let _ = storage.record_audit(
+            user_id,
+            item.chat_id,
+            "permission_decision",
+            &format!(
+                "session={} option={} ({})",
+                item.session_id, option_id, chosen_label
+            ),
+        );
+
+        let _ = tg
+            .edit_message_text(EditMessageTextParams {
+                chat_id: item.chat_id,
+                message_id: item.message_id,
+                text: format!(
+                    "🔐 <b>Permission Decision:</b> {}",
+                    escape_html(&chosen_label)
+                ),
+                parse_mode: Some("HTML".to_owned()),
+                link_preview_options: Some(LinkPreviewOptions { is_disabled: true }),
+                reply_markup: None,
+            })
+            .await;
+
+        Ok("Decision recorded.")
+    }
+
+    pub async fn cancel_for_session(
+        &self,
+        tg: &dyn TelegramApi,
+        acp: &AcpClient,
+        session_id: &str,
+    ) {
+        let keys: Vec<String> = {
+            let guard = self.pending.lock().await;
+            guard
+                .iter()
+                .filter(|(_, v)| v.session_id == session_id)
+                .map(|(k, _)| k.clone())
+                .collect()
+        };
+        for key in keys {
+            if let Some(item) = self.pending.lock().await.remove(&key) {
+                let _ = acp
+                    .respond_permission(item.rpc_id, PermissionOutcome::Cancelled)
+                    .await;
+                let _ = tg
+                    .edit_message_text(EditMessageTextParams {
+                        chat_id: item.chat_id,
+                        message_id: item.message_id,
+                        text: "⏹ <b>Permission cancelled (turn stopped).</b>".to_owned(),
+                        parse_mode: Some("HTML".to_owned()),
+                        link_preview_options: Some(LinkPreviewOptions { is_disabled: true }),
+                        reply_markup: None,
+                    })
+                    .await;
+            }
+        }
+    }
+}
+
+impl Default for PermissionBroker {
+    fn default() -> Self {
+        Self::new()
+    }
+}

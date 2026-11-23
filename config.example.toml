@@ -1,0 +1,29 @@
+[telegram]
+allowed_user_ids = [123456789]
+poll_timeout_secs = 30
+dm_edit_interval_ms = 900
+group_edit_interval_ms = 1500
+media_group_debounce_ms = 650
+text_burst_debounce_ms = 350
+
+[agy]
+binary = "/data/home/.local/bin/agy"
+default_cwd = "/data/workspace"
+extra_dirs = []
+permission_policy = "auto"
+sandbox = false
+process_per_session = false
+permission_timeout_secs = 300
+acp_log_file = "/data/state/agy-tg/acp.log"
+system_prompt_append = "Responses are rendered in Telegram HTML. Use concise GFM Markdown, code fences with language tags, and clean tables."
+
+[rendering]
+default_verbosity = "medium"
+default_table_mode = "auto"
+max_box_table_width = 48
+enable_table_png_button = true
+
+[storage]
+db_path = "/data/state/agy-tg/state.db"
+upload_dir = ".agy-tg-uploads"
+max_upload_mb = 20

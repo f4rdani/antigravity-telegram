@@ -1,0 +1,1381 @@
+use agy_tg::acp::client::AcpClient;
+use agy_tg::app::BotEngine;
+use agy_tg::config::{
+    AgyConfig, AppConfig, PermissionPolicy, RenderingConfig, StorageConfig, TelegramConfig,
+};
+use agy_tg::error::AppError;
+use agy_tg::markdown::chunker::utf16_len;
+use agy_tg::security::{AccessGuard, SecretRedactor};
+use agy_tg::storage::Storage;
+use agy_tg::telegram::api::TelegramApi;
+use agy_tg::telegram::types::*;
+use async_trait::async_trait;
+use serde_json::Value;
+use std::collections::HashMap;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
+use tokio::sync::{Mutex, mpsc};
+use tokio::time::{Duration, sleep};
+
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+enum RecordedAction {
+    SendMessage {
+        chat_id: i64,
+        thread_id: Option<i64>,
+        message_id: i64,
+        text: String,
+        markup: Option<InlineKeyboardMarkup>,
+    },
+    EditMessage {
+        chat_id: i64,
+        message_id: i64,
+        text: String,
+        markup: Option<InlineKeyboardMarkup>,
+    },
+    DeleteMessage {
+        chat_id: i64,
+        message_id: i64,
+    },
+    SendPhoto {
+        chat_id: i64,
+        filename: String,
+        bytes: Vec<u8>,
+        caption: Option<String>,
+    },
+    SendDocument {
+        chat_id: i64,
+        filename: String,
+        bytes: Vec<u8>,
+    },
+    AnswerCallback {
+        id: String,
+        text: Option<String>,
+    },
+    SetCommands(Vec<BotCommand>),
+}
+
+struct MockTelegramApi {
+    actions: Mutex<Vec<RecordedAction>>,
+    files: Mutex<HashMap<String, (String, Vec<u8>)>>,
+    next_id: AtomicI64,
+}
+
+impl MockTelegramApi {
+    fn new() -> Self {
+        Self {
+            actions: Mutex::new(Vec::new()),
+            files: Mutex::new(HashMap::new()),
+            next_id: AtomicI64::new(100),
+        }
+    }
+
+    async fn add_file(&self, file_id: &str, file_path: &str, bytes: Vec<u8>) {
+        self.files
+            .lock()
+            .await
+            .insert(file_id.to_owned(), (file_path.to_owned(), bytes));
+    }
+
+    async fn snapshot_actions(&self) -> Vec<RecordedAction> {
+        self.actions.lock().await.clone()
+    }
+
+    async fn clear_actions(&self) {
+        self.actions.lock().await.clear();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[async_trait]
+impl TelegramApi for MockTelegramApi {
+    async fn get_me(&self) -> Result<User, AppError> {
+        Ok(User {
+            id: 777,
+            is_bot: true,
+            first_name: "AgyRemote".to_owned(),
+            last_name: None,
+            username: Some("agy_remote_bot".to_owned()),
+        })
+    }
+
+    async fn get_updates(
+        &self,
+        _offset: Option<i64>,
+        _timeout_secs: u64,
+    ) -> Result<Vec<Update>, AppError> {
+        Ok(Vec::new())
+    }
+
+    async fn set_my_commands(&self, commands: &[BotCommand]) -> Result<(), AppError> {
+        self.actions
+            .lock()
+            .await
+            .push(RecordedAction::SetCommands(commands.to_vec()));
+        Ok(())
+    }
+
+    async fn send_message(&self, params: SendMessageParams) -> Result<Message, AppError> {
+        let mid = self.next_id.fetch_add(1, Ordering::SeqCst);
+        self.actions.lock().await.push(RecordedAction::SendMessage {
+            chat_id: params.chat_id,
+            thread_id: params.message_thread_id,
+            message_id: mid,
+            text: params.text.clone(),
+            markup: params.reply_markup.clone(),
+        });
+        Ok(Message {
+            message_id: mid,
+            message_thread_id: params.message_thread_id,
+            chat: Chat {
+                id: params.chat_id,
+                kind: "private".to_owned(),
+                ..Default::default()
+            },
+            text: Some(params.text),
+            ..Default::default()
+        })
+    }
+
+    async fn edit_message_text(
+        &self,
+        params: EditMessageTextParams,
+    ) -> Result<Option<Message>, AppError> {
+        self.actions.lock().await.push(RecordedAction::EditMessage {
+            chat_id: params.chat_id,
+            message_id: params.message_id,
+            text: params.text.clone(),
+            markup: params.reply_markup.clone(),
+        });
+        Ok(Some(Message {
+            message_id: params.message_id,
+            chat: Chat {
+                id: params.chat_id,
+                kind: "private".to_owned(),
+                ..Default::default()
+            },
+            text: Some(params.text),
+            ..Default::default()
+        }))
+    }
+
+    async fn delete_message(&self, chat_id: i64, message_id: i64) -> Result<(), AppError> {
+        self.actions
+            .lock()
+            .await
+            .push(RecordedAction::DeleteMessage {
+                chat_id,
+                message_id,
+            });
+        Ok(())
+    }
+
+    async fn send_chat_action(
+        &self,
+        _chat_id: i64,
+        _thread_id: Option<i64>,
+        _action: &str,
+    ) -> Result<(), AppError> {
+        Ok(())
+    }
+
+    async fn answer_callback_query(
+        &self,
+        callback_id: &str,
+        text: Option<&str>,
+        _show_alert: bool,
+    ) -> Result<(), AppError> {
+        self.actions
+            .lock()
+            .await
+            .push(RecordedAction::AnswerCallback {
+                id: callback_id.to_owned(),
+                text: text.map(ToOwned::to_owned),
+            });
+        Ok(())
+    }
+
+    async fn send_photo(
+        &self,
+        chat_id: i64,
+        thread_id: Option<i64>,
+        _reply_to: Option<i64>,
+        filename: &str,
+        bytes: Vec<u8>,
+        caption: Option<&str>,
+        _markup: Option<&InlineKeyboardMarkup>,
+    ) -> Result<Message, AppError> {
+        let mid = self.next_id.fetch_add(1, Ordering::SeqCst);
+        self.actions.lock().await.push(RecordedAction::SendPhoto {
+            chat_id,
+            filename: filename.to_owned(),
+            bytes,
+            caption: caption.map(ToOwned::to_owned),
+        });
+        Ok(Message {
+            message_id: mid,
+            message_thread_id: thread_id,
+            chat: Chat {
+                id: chat_id,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+    }
+
+    async fn send_document(
+        &self,
+        chat_id: i64,
+        thread_id: Option<i64>,
+        _reply_to: Option<i64>,
+        filename: &str,
+        bytes: Vec<u8>,
+        _caption: Option<&str>,
+    ) -> Result<Message, AppError> {
+        let mid = self.next_id.fetch_add(1, Ordering::SeqCst);
+        self.actions
+            .lock()
+            .await
+            .push(RecordedAction::SendDocument {
+                chat_id,
+                filename: filename.to_owned(),
+                bytes,
+            });
+        Ok(Message {
+            message_id: mid,
+            message_thread_id: thread_id,
+            chat: Chat {
+                id: chat_id,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+    }
+
+    async fn get_file(&self, file_id: &str) -> Result<TelegramFile, AppError> {
+        let guard = self.files.lock().await;
+        let (path, bytes) = guard
+            .get(file_id)
+            .cloned()
+            .ok_or_else(|| AppError::TelegramApi {
+                status: 404,
+                description: format!("missing mock file {file_id}"),
+                retry_after: None,
+            })?;
+        Ok(TelegramFile {
+            file_id: file_id.to_owned(),
+            file_size: Some(bytes.len() as u64),
+            file_path: Some(path),
+        })
+    }
+
+    async fn download_file(&self, file_path: &str, _max_bytes: usize) -> Result<Vec<u8>, AppError> {
+        let guard = self.files.lock().await;
+        for (fp, bytes) in guard.values() {
+            if fp == file_path {
+                return Ok(bytes.clone());
+            }
+        }
+        Err(AppError::TelegramApi {
+            status: 404,
+            description: format!("missing mock file_path {file_path}"),
+            retry_after: None,
+        })
+    }
+
+    async fn set_message_reaction(
+        &self,
+        _chat_id: i64,
+        _message_id: i64,
+        _emoji: &str,
+    ) -> Result<(), AppError> {
+        Ok(())
+    }
+}
+
+struct TestEnv {
+    dir: PathBuf,
+    state_json: PathBuf,
+    prompts_log: PathBuf,
+    tg: Arc<MockTelegramApi>,
+    engine: Arc<BotEngine<MockTelegramApi>>,
+    acp: Arc<AcpClient>,
+}
+
+impl Drop for TestEnv {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+async fn setup_test_env(name: &str, authed: bool, verified: bool) -> TestEnv {
+    let dir = std::env::temp_dir().join(format!("agy_tg_e2e_{}_{}", name, std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let state_json = dir.join("mock_state.json");
+    fs::write(
+        &state_json,
+        serde_json::json!({"authed": authed, "verified": verified}).to_string(),
+    )
+    .unwrap();
+    let prompts_log = dir.join("prompts.jsonl");
+    let acp_log = dir.join("acp.log");
+    let db_path = dir.join("state.db");
+    let mock_bin = dir.join("mock_agy");
+
+    fs::write(dir.join("sample.txt"), "hello export\n").unwrap();
+
+    let py = format!(
+        r##"#!/usr/bin/env python3
+import sys, json, os, threading, time
+
+STATE_FILE = {state_file:?}
+PROMPTS_LOG = {prompts_log:?}
+
+def read_state():
+    with open(STATE_FILE, "r") as f:
+        return json.load(f)
+
+def write_state(s):
+    with open(STATE_FILE, "w") as f:
+        json.dump(s, f)
+
+args = sys.argv[1:]
+if args[:2] == ["mcp", "list"]:
+    print("codegraph: connected")
+    sys.exit(0)
+if args[:2] == ["plugin", "list"]:
+    print("slint: enabled")
+    sys.exit(0)
+if args[:1] == ["-p=/usage"]:
+    print("Plan: Free | Remaining: 99%")
+    sys.exit(0)
+
+if "--login" in args:
+    sys.stdout.write("Open this link in a browser to log in with Google:\n\n  https://accounts.google.com/o/oauth2/auth?client_id=test&state=e2e\n\nThen paste the authorization code, or the full URL of the page you land on, and press Enter:\n")
+    sys.stdout.flush()
+    code = sys.stdin.readline().strip()
+    if "ok" in code or "code=" in code:
+        st = read_state()
+        st["authed"] = True
+        write_state(st)
+        print("Successfully authenticated!")
+        sys.exit(0)
+    print("Invalid auth code", file=sys.stderr)
+    sys.exit(1)
+
+log_path = None
+for i, a in enumerate(args):
+    if a == "--log-file" and i + 1 < len(args):
+        log_path = args[i + 1]
+skip_perms = "--dangerously-skip-permissions" in args
+
+write_lock = threading.Lock()
+cancel_flag = threading.Event()
+perm_waiters = {{}}
+sess_counter = 0
+
+def send(obj):
+    with write_lock:
+        sys.stdout.write(json.dumps(obj) + "\n")
+        sys.stdout.flush()
+
+def run_prompt(mid, params):
+    global cancel_flag
+    cancel_flag.clear()
+    sid = params["sessionId"]
+    blocks = params["prompt"]
+    with open(PROMPTS_LOG, "a") as pf:
+        pf.write(json.dumps({{"sessionId": sid, "blocks": blocks}}) + "\n")
+
+    texts = [b.get("text", "") for b in blocks if b.get("type") == "text"]
+    images = sum(1 for b in blocks if b.get("type") == "image")
+    resources = sum(1 for b in blocks if b.get("type") == "resource")
+    joined = "\n".join(texts)
+
+    st = read_state()
+    if not st.get("verified", True):
+        if log_path:
+            with open(log_path, "a") as lf:
+                lf.write('  "validation_url": "https://accounts.google.com/v3/signin/continue?plt=E2E_VERIFY_PLT\\u0026flowName=GlifWebSignIn",\n')
+                lf.write('  "validation_learn_more_url": "https://support.google.com/accounts?p=al_alert"\n')
+                lf.write('E1123 02:37:01 PERMISSION_DENIED (code 403): Verify your account to continue.\n')
+        send({{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":sid,"update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"\n⚠ Verification Required\n"}}}}}}}})
+        send({{"jsonrpc":"2.0","id":mid,"result":{{"stopReason":"end_turn"}}}})
+        return
+
+    if "need_perm" in joined and not skip_perms:
+        ev = threading.Event()
+        perm_waiters[8888] = [ev, None]
+        send({{"jsonrpc":"2.0","id":8888,"method":"session/request_permission","params":{{"sessionId":sid,"toolCall":{{"toolCallId":"tc_perm","title":"Run deploy.sh","kind":"execute","status":"pending","rawInput":{{"cmd":"./deploy.sh"}}}},"options":[{{"optionId":"allow_once","name":"Allow Once","kind":"allow_once"}},{{"optionId":"reject_once","name":"Deny","kind":"reject_once"}}]}}}})
+        ev.wait(timeout=10)
+        outcome = perm_waiters.pop(8888)[1]
+        opt = outcome.get("optionId", "cancelled") if isinstance(outcome, dict) else "cancelled"
+        send({{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":sid,"update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":f"Permission result: {{opt}}"}}}}}}}})
+        send({{"jsonrpc":"2.0","id":mid,"result":{{"stopReason":"end_turn"}}}})
+        return
+
+    if "slow_turn" in joined:
+        send({{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":sid,"update":{{"sessionUpdate":"agent_thought_chunk","content":{{"type":"text","text":"working slowly..."}}}}}}}})
+        for _ in range(100):
+            if cancel_flag.is_set():
+                send({{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":sid,"update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"Stopped mid-turn."}}}}}}}})
+                send({{"jsonrpc":"2.0","id":mid,"result":{{"stopReason":"cancelled"}}}})
+                return
+            time.sleep(0.05)
+        send({{"jsonrpc":"2.0","id":mid,"result":{{"stopReason":"end_turn"}}}})
+        return
+
+    if "rich_table" in joined:
+        long_code = "let x = 1;\n" * 450
+        md = (
+            "# Report\n\n"
+            "| Key | Val |\n| --- | ---: |\n| CPU | 12% |\n| RAM | 14MB |\n\n"
+            "| Service | Endpoint | Region | Latency | Status | Owner |\n"
+            "| --- | --- | --- | --- | --- | --- |\n"
+            "| `gw` | [docs](https://example.com) | ap-1 | 5ms | OK | Core |\n\n"
+            f"```rust\n{{long_code}}```\n"
+        )
+        send({{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":sid,"update":{{"sessionUpdate":"agent_thought_chunk","content":{{"type":"text","text":"compiling report"}}}}}}}})
+        send({{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":sid,"update":{{"sessionUpdate":"tool_call","toolCallId":"t1","title":"Inspect metrics","kind":"read","status":"completed"}}}}}})
+        send({{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":sid,"update":{{"sessionUpdate":"plan","entries":[{{"content":"Collect","status":"completed","priority":"high"}}]}}}}}})
+        send({{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":sid,"update":{{"sessionUpdate":"usage_update","used":2048,"size":1048576}}}}}})
+        send({{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":sid,"update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":md}}}}}}}})
+        send({{"jsonrpc":"2.0","id":mid,"result":{{"stopReason":"end_turn"}}}})
+        return
+
+    send({{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":sid,"update":{{"sessionUpdate":"usage_update","used":128,"size":1048576}}}}}})
+    reply = f"OK | text={{joined}} | images={{images}} | resources={{resources}} | skip_perms={{skip_perms}}"
+    send({{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":sid,"update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":reply}}}}}}}})
+    send({{"jsonrpc":"2.0","id":mid,"result":{{"stopReason":"end_turn"}}}})
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    if "id" in msg and "method" not in msg:
+        rid = msg["id"]
+        if rid in perm_waiters:
+            perm_waiters[rid][1] = msg.get("result", {{}}).get("outcome")
+            perm_waiters[rid][0].set()
+        continue
+    mid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {{}}
+    if method == "initialize":
+        send({{"jsonrpc":"2.0","id":mid,"result":{{"protocolVersion":1,"agentCapabilities":{{"loadSession":True,"promptCapabilities":{{"image":True,"embeddedContext":True}}}},"agentInfo":{{"name":"Mock Antigravity ACP","version":"1.5.14"}},"authMethods":[{{"id":"oauth-personal","name":"Google","description":"OAuth"}}]}}}})
+    elif method == "session/new":
+        st = read_state()
+        if not st.get("authed", False):
+            send({{"jsonrpc":"2.0","id":mid,"error":{{"code":-32000,"message":"Authentication required"}}}})
+        else:
+            sess_counter += 1
+            sid = f"e2e-sess-{{sess_counter}}"
+            send({{"jsonrpc":"2.0","id":mid,"result":{{"sessionId":sid,"models":{{"availableModels":[{{"modelId":"gemini-4-neon-xhigh","name":"Gemini 4 Neon"}}],"currentModelId":"gemini-4-neon-xhigh"}},"modes":{{"currentModeId":"auto","availableModes":[{{"id":"auto","name":"Auto","description":"Auto"}},{{"id":"plan","name":"Plan","description":"Plan"}}]}},"configOptions":[{{"id":"model","name":"Model","category":"model","type":"select","currentValue":"gemini-4-neon-xhigh","options":[{{"value":"gemini-4-neon-xhigh","name":"Gemini 4 Neon"}},{{"value":"gemini-4-hydrogen-high","name":"Gemini 4 Hydrogen"}}]}},{{"id":"thought_level","name":"Thinking Level","category":"thought_level","type":"select","currentValue":"high","options":[{{"value":"low","name":"Low"}},{{"value":"high","name":"High"}}]}},{{"id":"mode","name":"Mode","category":"mode","type":"select","currentValue":"auto","options":[{{"value":"auto","name":"Auto"}},{{"value":"plan","name":"Plan"}}]}}]}}}})
+            send({{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":sid,"update":{{"sessionUpdate":"available_commands_update","availableCommands":[{{"name":"compact","description":"Compact context"}},{{"name":"grill-me","description":"Interview"}}]}}}}}})
+    elif method == "session/list":
+        send({{"jsonrpc":"2.0","id":mid,"result":{{"sessions":[{{"sessionId":"e2e-sess-saved","cwd":params.get("cwd","/data/workspace"),"title":"Saved Work"}}]}}}})
+    elif method == "session/resume":
+        sid = params.get("sessionId","e2e-sess-saved")
+        send({{"jsonrpc":"2.0","id":mid,"result":{{"sessionId":sid,"models":{{"availableModels":[{{"modelId":"gemini-4-neon-xhigh","name":"Gemini 4 Neon"}}],"currentModelId":"gemini-4-neon-xhigh"}},"modes":{{"currentModeId":"auto","availableModes":[]}},"configOptions":[]}}}})
+    elif method == "session/close":
+        send({{"jsonrpc":"2.0","id":mid,"result":{{}}}})
+    elif method == "session/set_config_option":
+        send({{"jsonrpc":"2.0","id":mid,"result":{{"configOptions":[{{"id":params["configId"],"name":params["configId"],"category":params["configId"],"type":"select","currentValue":params["value"],"options":[{{"value":params["value"],"name":params["value"]}}]}}]}}}})
+    elif method == "logout":
+        st = read_state()
+        st["authed"] = False
+        write_state(st)
+        send({{"jsonrpc":"2.0","id":mid,"result":{{}}}})
+    elif method == "session/cancel":
+        cancel_flag.set()
+    elif method == "session/prompt":
+        threading.Thread(target=run_prompt, args=(mid, params), daemon=True).start()
+"##,
+        state_file = state_json.to_string_lossy(),
+        prompts_log = prompts_log.to_string_lossy()
+    );
+
+    fs::write(&mock_bin, py).unwrap();
+    let mut perms = fs::metadata(&mock_bin).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&mock_bin, perms).unwrap();
+
+    let cfg = AppConfig {
+        telegram: TelegramConfig {
+            allowed_user_ids: vec![111],
+            dm_edit_interval_ms: 50,
+            group_edit_interval_ms: 50,
+            media_group_debounce_ms: 80,
+            text_burst_debounce_ms: 80,
+            ..Default::default()
+        },
+        agy: AgyConfig {
+            binary: mock_bin,
+            default_cwd: dir.clone(),
+            permission_policy: PermissionPolicy::Auto,
+            permission_timeout_secs: 30,
+            acp_log_file: acp_log,
+            ..Default::default()
+        },
+        rendering: RenderingConfig::default(),
+        storage: StorageConfig {
+            db_path,
+            upload_dir: ".agy-tg-uploads".to_owned(),
+            max_upload_mb: 10,
+        },
+    };
+
+    let redactor = Arc::new(SecretRedactor::default());
+    let guard = AccessGuard::from_config(&cfg.telegram).unwrap();
+    let storage = Storage::open(&cfg.storage.db_path).unwrap();
+    let tg = Arc::new(MockTelegramApi::new());
+    let (ev_tx, ev_rx) = mpsc::unbounded_channel();
+    let acp = Arc::new(AcpClient::new(
+        cfg.agy.clone(),
+        Arc::clone(&redactor),
+        ev_tx,
+    ));
+    acp.connect_and_initialize().await.unwrap();
+
+    let engine = BotEngine::new(
+        cfg,
+        Arc::clone(&tg),
+        Arc::clone(&acp),
+        storage,
+        guard,
+        redactor,
+    );
+    let _ev_handle = engine.start_event_loop(ev_rx);
+
+    TestEnv {
+        dir,
+        state_json,
+        prompts_log,
+        tg,
+        engine,
+        acp,
+    }
+}
+
+fn user_msg(id: i64, chat_id: i64, user_id: i64, thread_id: Option<i64>, text: &str) -> Message {
+    Message {
+        message_id: id,
+        message_thread_id: thread_id,
+        from: Some(User {
+            id: user_id,
+            first_name: "Human".to_owned(),
+            username: Some("human".to_owned()),
+            ..Default::default()
+        }),
+        chat: Chat {
+            id: chat_id,
+            kind: if thread_id.is_some() {
+                "supergroup".to_owned()
+            } else {
+                "private".to_owned()
+            },
+            is_forum: Some(thread_id.is_some()),
+            ..Default::default()
+        },
+        text: Some(text.to_owned()),
+        ..Default::default()
+    }
+}
+
+fn cb_upd(
+    uid: i64,
+    user_id: i64,
+    chat_id: i64,
+    thread_id: Option<i64>,
+    msg_id: i64,
+    data: &str,
+) -> Update {
+    Update {
+        update_id: uid,
+        callback_query: Some(CallbackQuery {
+            id: format!("cbq_{uid}"),
+            from: User {
+                id: user_id,
+                first_name: "Human".to_owned(),
+                ..Default::default()
+            },
+            message: Some(Box::new(Message {
+                message_id: msg_id,
+                message_thread_id: thread_id,
+                chat: Chat {
+                    id: chat_id,
+                    kind: "private".to_owned(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })),
+            data: Some(data.to_owned()),
+        }),
+        ..Default::default()
+    }
+}
+fn read_prompts(path: &PathBuf) -> Vec<Value> {
+    let raw = fs::read_to_string(path).unwrap_or_default();
+    raw.lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn e2e_scenario_1_and_2_unauth_login_and_verification_flow() {
+    let env = setup_test_env("auth_verify", false, false).await;
+
+    env.engine
+        .handle_update(Update {
+            update_id: 1,
+            message: Some(user_msg(1, 500, 111, None, "build rust service")),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    env.engine.wait_until_idle(500, 0).await;
+
+    let actions = env.tg.snapshot_actions().await;
+    assert!(actions.iter().any(|a| matches!(
+        a,
+        RecordedAction::SendMessage { text, markup: Some(mk), .. }
+            if text.contains("Sign-In Required")
+                && mk.inline_keyboard.iter().flatten().any(|b| b.callback_data.as_deref() == Some("cb:login"))
+    )));
+
+    env.tg.clear_actions().await;
+    env.engine
+        .handle_update(cb_upd(2, 111, 500, None, 100, "cb:login"))
+        .await
+        .unwrap();
+    let actions = env.tg.snapshot_actions().await;
+    assert!(actions.iter().any(|a| matches!(
+        a,
+        RecordedAction::SendMessage { text, markup: Some(mk), .. }
+            if text.contains("Google Sign-In")
+                && mk.inline_keyboard.iter().flatten().any(|b| {
+                    b.url.as_deref().unwrap_or("").starts_with("https://accounts.google.com/o/oauth2/auth")
+                })
+    )));
+
+    env.tg.clear_actions().await;
+    env.engine
+        .handle_update(Update {
+            update_id: 3,
+            message: Some(user_msg(
+                2,
+                500,
+                111,
+                None,
+                "https://antigravity.google/oauth-callback?code=ok_secret_code",
+            )),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let actions = env.tg.snapshot_actions().await;
+    assert!(actions.iter().any(|a| matches!(
+        a,
+        RecordedAction::DeleteMessage {
+            chat_id: 500,
+            message_id: 2
+        }
+    )));
+    assert!(actions.iter().any(|a| matches!(
+        a,
+        RecordedAction::SendMessage { text, .. } if text.contains("signed in")
+    )));
+
+    env.tg.clear_actions().await;
+    env.engine
+        .handle_update(cb_upd(4, 111, 500, None, 102, "cb:retry"))
+        .await
+        .unwrap();
+    env.engine.wait_until_idle(500, 0).await;
+
+    let actions = env.tg.snapshot_actions().await;
+    let verify_card = actions.iter().find_map(|a| match a {
+        RecordedAction::EditMessage {
+            text,
+            markup: Some(mk),
+            ..
+        }
+        | RecordedAction::SendMessage {
+            text,
+            markup: Some(mk),
+            ..
+        } if text.contains("Verification Required") => Some(mk.clone()),
+        _ => None,
+    });
+    let mk = verify_card.expect("verification card with clickable URLs");
+    let urls: Vec<&str> = mk
+        .inline_keyboard
+        .iter()
+        .flatten()
+        .filter_map(|b| b.url.as_deref())
+        .collect();
+    assert!(
+        urls.iter()
+            .any(|u| u.contains("E2E_VERIFY_PLT") && u.contains("&flowName="))
+    );
+    assert!(
+        urls.iter()
+            .any(|u| u.contains("support.google.com/accounts"))
+    );
+
+    fs::write(
+        &env.state_json,
+        serde_json::json!({"authed": true, "verified": true}).to_string(),
+    )
+    .unwrap();
+
+    env.tg.clear_actions().await;
+    env.engine
+        .handle_update(cb_upd(5, 111, 500, None, 103, "cb:retry"))
+        .await
+        .unwrap();
+    env.engine.wait_until_idle(500, 0).await;
+
+    let actions = env.tg.snapshot_actions().await;
+    assert!(actions.iter().any(|a| matches!(
+        a,
+        RecordedAction::EditMessage { text, .. }
+        | RecordedAction::SendMessage { text, .. }
+            if text.contains("build rust service")
+    )));
+
+    env.acp.shutdown().await;
+}
+
+#[tokio::test]
+async fn e2e_scenario_3_unauthorized_drop_and_audit() {
+    let env = setup_test_env("unauth_drop", true, true).await;
+
+    env.engine
+        .handle_update(Update {
+            update_id: 1,
+            message: Some(user_msg(1, 500, 999_999, None, "rm -rf /")),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    env.engine
+        .handle_update(Update {
+            update_id: 2,
+            edited_message: Some(user_msg(1, 500, 999_999, None, "edited attack")),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    env.engine
+        .handle_update(cb_upd(3, 999_999, 500, None, 1, "cb:login"))
+        .await
+        .unwrap();
+
+    assert!(env.tg.snapshot_actions().await.is_empty());
+    let audits = env.engine.state.storage.recent_audit(10).unwrap();
+    assert_eq!(audits.len(), 3);
+    assert!(audits.iter().all(|a| a.user_id == 999_999));
+
+    env.acp.shutdown().await;
+}
+
+#[tokio::test]
+async fn e2e_scenario_4_1to1_cli_controls_and_permissions() {
+    let env = setup_test_env("cli_controls", true, true).await;
+
+    for (uid, cmd) in [
+        (1, "/start"),
+        (2, "/model"),
+        (3, "/effort"),
+        (4, "/mode"),
+        (5, "/context"),
+        (6, "/verbose high"),
+        (7, "/status"),
+        (8, "/mcp"),
+        (9, "/plugins"),
+        (10, "/usage"),
+        (11, "!echo shell_ok"),
+        (12, "/file sample.txt"),
+        (13, "/resume"),
+    ] {
+        env.engine
+            .handle_update(Update {
+                update_id: uid,
+                message: Some(user_msg(uid, 500, 111, None, cmd)),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+    }
+
+    let actions = env.tg.snapshot_actions().await;
+    assert!(actions.iter().any(|a| matches!(
+        a,
+        RecordedAction::SendMessage { text, .. } if text.contains("shell_ok")
+    )));
+    assert!(actions.iter().any(|a| matches!(
+        a,
+        RecordedAction::SendDocument { chat_id: 500, filename, bytes } if filename == "sample.txt" && bytes == b"hello export\n"
+    )));
+    assert!(actions.iter().any(|a| matches!(
+        a,
+        RecordedAction::SendMessage { text, .. } if text.contains("codegraph: connected")
+    )));
+
+    env.engine
+        .handle_update(cb_upd(
+            14,
+            111,
+            500,
+            None,
+            101,
+            "cb:model:gemini-4-hydrogen-high",
+        ))
+        .await
+        .unwrap();
+    env.engine
+        .handle_update(cb_upd(15, 111, 500, None, 102, "cb:effort:low"))
+        .await
+        .unwrap();
+    env.engine
+        .handle_update(cb_upd(16, 111, 500, None, 103, "cb:mode:plan"))
+        .await
+        .unwrap();
+    env.engine
+        .handle_update(cb_upd(17, 111, 500, None, 112, "cb:resume:e2e-sess-saved"))
+        .await
+        .unwrap();
+
+    let mut synced_grill = false;
+    for _ in 0..20 {
+        let all_acts = env.tg.snapshot_actions().await;
+        if all_acts.iter().any(|a| matches!(a, RecordedAction::SetCommands(cmds) if cmds.iter().any(|c| c.command == "grill_me"))) {
+            synced_grill = true;
+            break;
+        }
+        sleep(Duration::from_millis(20)).await;
+    }
+    assert!(synced_grill, "expected setMyCommands to include grill_me");
+
+    env.tg.clear_actions().await;
+    env.engine
+        .handle_update(Update {
+            update_id: 18,
+            message: Some(user_msg(50, 500, 111, None, "need_perm")),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let mut perm_cb_data = None;
+    for _ in 0..40 {
+        let acts = env.tg.snapshot_actions().await;
+        for a in acts {
+            if let RecordedAction::SendMessage {
+                text,
+                markup: Some(mk),
+                ..
+            } = a
+                && text.contains("Permission Required")
+            {
+                perm_cb_data = mk
+                    .inline_keyboard
+                    .iter()
+                    .flatten()
+                    .find(|b| b.text.contains("Allow"))
+                    .and_then(|b| b.callback_data.clone());
+                break;
+            }
+        }
+        if perm_cb_data.is_some() {
+            break;
+        }
+        sleep(Duration::from_millis(50)).await;
+    }
+    let cb_data = perm_cb_data.expect("permission inline button");
+    env.engine
+        .handle_update(cb_upd(19, 111, 500, None, 120, &cb_data))
+        .await
+        .unwrap();
+    env.engine.wait_until_idle(500, 0).await;
+
+    let acts = env.tg.snapshot_actions().await;
+    assert!(acts.iter().any(|a| matches!(
+        a,
+        RecordedAction::EditMessage { text, .. }
+        | RecordedAction::SendMessage { text, .. }
+            if text.contains("Permission result: allow_once")
+    )));
+
+    env.tg.clear_actions().await;
+    env.engine
+        .handle_update(Update {
+            update_id: 20,
+            message: Some(user_msg(51, 500, 111, None, "/permissions full")),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    env.engine
+        .handle_update(Update {
+            update_id: 21,
+            message: Some(user_msg(52, 500, 111, None, "need_perm")),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    env.engine.wait_until_idle(500, 0).await;
+
+    let acts = env.tg.snapshot_actions().await;
+    assert!(acts.iter().any(|a| matches!(
+        a,
+        RecordedAction::EditMessage { text, .. }
+        | RecordedAction::SendMessage { text, .. }
+            if text.contains("skip_perms=True")
+    )));
+
+    env.tg.clear_actions().await;
+    env.engine
+        .handle_update(Update {
+            update_id: 22,
+            message: Some(user_msg(53, 500, 111, None, "/grill_me design db")),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    env.engine.wait_until_idle(500, 0).await;
+    let prompts = read_prompts(&env.prompts_log);
+    let last_prompt_txt = prompts.last().unwrap()["blocks"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert_eq!(last_prompt_txt, "/grill-me design db");
+
+    env.acp.shutdown().await;
+}
+
+#[tokio::test]
+async fn e2e_scenario_5_rich_markdown_tables_png_and_chunking() {
+    let env = setup_test_env("rich_tables", true, true).await;
+
+    env.engine
+        .handle_update(Update {
+            update_id: 1,
+            message: Some(user_msg(1, 500, 111, None, "rich_table")),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    env.engine.wait_until_idle(500, 0).await;
+
+    let acts = env.tg.snapshot_actions().await;
+    let mut all_texts = Vec::new();
+    let mut table_btn_cb = None;
+    for a in &acts {
+        match a {
+            RecordedAction::SendMessage { text, markup, .. }
+            | RecordedAction::EditMessage { text, markup, .. } => {
+                assert!(utf16_len(text) <= 4096);
+                all_texts.push(text.clone());
+                if let Some(mk) = markup {
+                    for b in mk.inline_keyboard.iter().flatten() {
+                        if let Some(cd) = &b.callback_data
+                            && cd.starts_with("cb:tbl:")
+                        {
+                            table_btn_cb = Some(cd.clone());
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let combined = all_texts.join("\n");
+    assert!(combined.contains("<pre>┌"));
+    assert!(combined.contains("<blockquote><b>1. <code>gw</code></b>"));
+    assert!(combined.contains("language-rust"));
+    assert!(combined.contains("<blockquote expandable>💭 <b>Thinking</b>"));
+
+    let tbl_cb = table_btn_cb.expect("table png callback button");
+    env.tg.clear_actions().await;
+    env.engine
+        .handle_update(cb_upd(2, 111, 500, None, 100, &tbl_cb))
+        .await
+        .unwrap();
+
+    let png_acts = env.tg.snapshot_actions().await;
+    assert!(png_acts.iter().any(|a| matches!(
+        a,
+        RecordedAction::SendPhoto { chat_id: 500, filename, bytes, caption }
+            if filename.ends_with(".png") && caption.is_some() && bytes.starts_with(b"\x89PNG\r\n\x1a\n") && bytes.len() > 1024
+    )));
+
+    env.acp.shutdown().await;
+}
+
+#[tokio::test]
+async fn e2e_scenario_6_all_telegram_features() {
+    let env = setup_test_env("tg_features", true, true).await;
+
+    let tiny_png = vec![
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0,
+        0, 0, 1, 8, 2, 0, 0, 0, 144, 119, 83, 222,
+    ];
+    env.tg
+        .add_file("ph1", "photos/ph1.png", tiny_png.clone())
+        .await;
+    env.tg
+        .add_file("ph2", "photos/ph2.png", tiny_png.clone())
+        .await;
+    env.tg
+        .add_file("ph3", "photos/ph3.png", tiny_png.clone())
+        .await;
+    env.tg
+        .add_file("doc1", "docs/main.rs", b"fn main() {}".to_vec())
+        .await;
+    env.tg
+        .add_file("v1", "voice/v1.ogg", b"OggS".to_vec())
+        .await;
+    env.tg
+        .add_file("vid1", "videos/clip.mp4", b"ftypmp42".to_vec())
+        .await;
+    env.tg
+        .add_file("vthumb", "videos/thumb.png", tiny_png.clone())
+        .await;
+    env.tg
+        .add_file("stk1", "stickers/s1.png", tiny_png.clone())
+        .await;
+
+    for (idx, fid) in ["ph1", "ph2", "ph3"].iter().enumerate() {
+        let mut m = user_msg(10 + idx as i64, 500, 111, None, "");
+        m.media_group_id = Some("album_xyz".to_owned());
+        if idx == 0 {
+            m.caption = Some("Analyze these 3 screenshots".to_owned());
+        }
+        m.photo = Some(vec![PhotoSize {
+            file_id: (*fid).to_owned(),
+            width: 800,
+            height: 600,
+            ..Default::default()
+        }]);
+        env.engine
+            .handle_update(Update {
+                update_id: 1 + idx as i64,
+                message: Some(m),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+    }
+    sleep(Duration::from_millis(160)).await;
+    env.engine.wait_until_idle(500, 0).await;
+
+    let prompts = read_prompts(&env.prompts_log);
+    assert_eq!(prompts.len(), 1);
+    let blocks = prompts[0]["blocks"].as_array().unwrap();
+    let img_count = blocks.iter().filter(|b| b["type"] == "image").count();
+    assert_eq!(img_count, 3);
+
+    let mut rich_media_msg = user_msg(20, 500, 111, None, "");
+    rich_media_msg.caption = Some("Check all media".to_owned());
+    rich_media_msg.forward_origin = Some(MessageOrigin::Channel {
+        chat: Chat {
+            id: -100999,
+            title: Some("Infra Alerts".to_owned()),
+            ..Default::default()
+        },
+        message_id: 88,
+        author_signature: Some("ops".to_owned()),
+        date: 1700000000,
+    });
+    let mut replied = user_msg(12, 500, 111, None, "Earlier screenshot upload");
+    replied.from = Some(User {
+        id: 111,
+        username: Some("human".to_owned()),
+        ..Default::default()
+    });
+    rich_media_msg.reply_to_message = Some(Box::new(replied));
+    rich_media_msg.quote = Some(TextQuote {
+        text: "screenshot".to_owned(),
+        ..Default::default()
+    });
+    rich_media_msg.document = Some(Document {
+        file_id: "doc1".to_owned(),
+        file_name: Some("main.rs".to_owned()),
+        mime_type: Some("text/x-rust".to_owned()),
+        ..Default::default()
+    });
+    rich_media_msg.voice = Some(Voice {
+        file_id: "v1".to_owned(),
+        duration: 4,
+        ..Default::default()
+    });
+    rich_media_msg.video = Some(Video {
+        file_id: "vid1".to_owned(),
+        width: 1280,
+        height: 720,
+        duration: 5,
+        thumbnail: Some(PhotoSize {
+            file_id: "vthumb".to_owned(),
+            width: 320,
+            height: 180,
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    rich_media_msg.sticker = Some(Sticker {
+        file_id: "stk1".to_owned(),
+        emoji: Some("🔥".to_owned()),
+        set_name: Some("DevPack".to_owned()),
+        ..Default::default()
+    });
+    rich_media_msg.location = Some(Location {
+        latitude: -6.2,
+        longitude: 106.8,
+    });
+    rich_media_msg.contact = Some(Contact {
+        phone_number: "+628111".to_owned(),
+        first_name: "Budi".to_owned(),
+        last_name: None,
+    });
+    rich_media_msg.poll = Some(Poll {
+        question: "Deploy?".to_owned(),
+        options: vec![PollOption {
+            text: "Yes".to_owned(),
+            voter_count: 3,
+        }],
+    });
+    env.engine
+        .handle_update(Update {
+            update_id: 10,
+            message: Some(rich_media_msg),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    env.engine.wait_until_idle(500, 0).await;
+
+    let prompts = read_prompts(&env.prompts_log);
+    let last_p = prompts.last().unwrap();
+    let p_txt = last_p["blocks"][0]["text"].as_str().unwrap();
+    assert!(p_txt.contains("Forwarded from channel 'Infra Alerts' #88 (ops)"));
+    assert!(p_txt.contains("Quoted snippet: \"screenshot\""));
+    assert!(p_txt.contains("Referenced message attached files:"));
+    assert!(p_txt.contains("Attached voice note (4s)"));
+    assert!(p_txt.contains("Sticker: 🔥"));
+    assert!(p_txt.contains("Location: lat -6.2, lon 106.8"));
+    assert!(p_txt.contains("Shared Contact: Budi"));
+    assert!(p_txt.contains("Poll: Deploy?"));
+    assert!(
+        last_p["blocks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|b| b["type"] == "resource")
+    );
+    assert_eq!(
+        last_p["blocks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|b| b["type"] == "image")
+            .count(),
+        2
+    );
+
+    let burst_a = "A".repeat(1600);
+    let burst_b = "B".repeat(200);
+    env.engine
+        .handle_update(Update {
+            update_id: 11,
+            message: Some(user_msg(21, 500, 111, None, &burst_a)),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    env.engine
+        .handle_update(Update {
+            update_id: 12,
+            message: Some(user_msg(22, 500, 111, None, &burst_b)),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    sleep(Duration::from_millis(160)).await;
+    env.engine.wait_until_idle(500, 0).await;
+    let prompts = read_prompts(&env.prompts_log);
+    let burst_txt = prompts.last().unwrap()["blocks"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert!(burst_txt.contains(&burst_a) && burst_txt.contains(&burst_b));
+
+    env.engine
+        .handle_update(Update {
+            update_id: 13,
+            edited_message: Some(user_msg(22, 500, 111, None, "corrected post-turn prompt")),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    env.engine.wait_until_idle(500, 0).await;
+    let prompts = read_prompts(&env.prompts_log);
+    let edit_txt = prompts.last().unwrap()["blocks"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert!(edit_txt.contains("User edited message #22"));
+    assert!(edit_txt.contains("corrected post-turn prompt"));
+
+    env.tg.clear_actions().await;
+    env.engine
+        .handle_update(Update {
+            update_id: 14,
+            message: Some(user_msg(30, 500, 111, None, "slow_turn")),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let mut placeholder_id = None;
+    for _ in 0..40 {
+        let acts = env.tg.snapshot_actions().await;
+        for a in acts {
+            if let RecordedAction::SendMessage {
+                message_id, text, ..
+            } = a
+                && text.contains("Thinking")
+            {
+                placeholder_id = Some(message_id);
+                break;
+            }
+        }
+        if placeholder_id.is_some() {
+            break;
+        }
+        sleep(Duration::from_millis(25)).await;
+    }
+    let ph_id = placeholder_id.expect("slow_turn placeholder");
+
+    env.engine
+        .handle_update(Update {
+            update_id: 15,
+            message: Some(user_msg(31, 500, 111, None, "queued typo")),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    env.engine
+        .handle_update(Update {
+            update_id: 16,
+            edited_message: Some(user_msg(31, 500, 111, None, "queued edited text")),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    env.engine
+        .handle_update(Update {
+            update_id: 17,
+            message_reaction: Some(MessageReactionUpdated {
+                chat: Chat {
+                    id: 500,
+                    kind: "private".to_owned(),
+                    ..Default::default()
+                },
+                message_id: ph_id,
+                user: Some(User {
+                    id: 111,
+                    ..Default::default()
+                }),
+                new_reaction: vec![ReactionType {
+                    kind: "emoji".to_owned(),
+                    emoji: Some("🛑".to_owned()),
+                }],
+            }),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    env.engine.wait_until_idle(500, 0).await;
+
+    let prompts = read_prompts(&env.prompts_log);
+    let q_txt = prompts.last().unwrap()["blocks"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert_eq!(q_txt, "queued edited text");
+
+    env.engine
+        .handle_update(Update {
+            update_id: 18,
+            message: Some(user_msg(40, -100777, 111, Some(101), "topic A")),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    env.engine
+        .handle_update(Update {
+            update_id: 19,
+            message: Some(user_msg(41, -100777, 111, Some(202), "topic B")),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    env.engine.wait_until_idle(-100777, 101).await;
+    env.engine.wait_until_idle(-100777, 202).await;
+
+    let b1 = env
+        .engine
+        .state
+        .storage
+        .get_or_init_binding(
+            -100777,
+            101,
+            "",
+            &[],
+            Default::default(),
+            Default::default(),
+            Default::default(),
+        )
+        .unwrap();
+    let b2 = env
+        .engine
+        .state
+        .storage
+        .get_or_init_binding(
+            -100777,
+            202,
+            "",
+            &[],
+            Default::default(),
+            Default::default(),
+            Default::default(),
+        )
+        .unwrap();
+    assert!(b1.session_id.is_some() && b2.session_id.is_some());
+    assert_ne!(b1.session_id, b2.session_id);
+    let topic_acts = env.tg.snapshot_actions().await;
+    assert!(topic_acts.iter().any(|a| matches!(
+        a,
+        RecordedAction::SendMessage {
+            chat_id: -100777,
+            thread_id: Some(101),
+            ..
+        }
+    )));
+    assert!(topic_acts.iter().any(|a| matches!(
+        a,
+        RecordedAction::SendMessage {
+            chat_id: -100777,
+            thread_id: Some(202),
+            ..
+        }
+    )));
+
+    env.acp.shutdown().await;
+}

@@ -1,0 +1,36 @@
+[package]
+name = "agy-tg"
+version = "0.1.0"
+edition = "2024"
+description = "1:1 Telegram remote bridge for Google Antigravity CLI (agy)"
+
+[features]
+default = ["table-image"]
+table-image = ["dep:resvg"]
+
+[dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "io-util", "sync", "time", "signal", "fs"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "multipart", "stream"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rusqlite = { version = "0.34", features = ["bundled"] }
+pulldown-cmark = { version = "0.13", default-features = false }
+unicode-width = "0.2"
+base64 = "0.22"
+clap = { version = "4", features = ["derive", "env"] }
+toml = "0.8"
+secrecy = { version = "0.10", features = ["serde"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+thiserror = "2"
+anyhow = "1"
+chrono = { version = "0.4", features = ["serde"] }
+lru = "0.12"
+async-trait = "0.1"
+resvg = { version = "0.45", optional = true }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+opt-level = "s"

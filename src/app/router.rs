@@ -1,0 +1,669 @@
+use crate::acp::client::{AcpClient, AcpEvent};
+use crate::acp::protocol::ContentBlock;
+use crate::app::auth_flow::{handle_auth_code_input, load_binding, send_html};
+use crate::app::callbacks::{CallbackOutcome, handle_callback_query, make_queued_item};
+use crate::app::cmd_exec::{CommandDispatch, handle_bridge_command};
+use crate::app::commands::{build_bot_commands, parse_slash_command};
+use crate::app::state::{EngineState, PendingMediaGroup, PendingTextBurst};
+use crate::app::turn_runner::{apply_meta_update, run_turn_worker};
+use crate::config::AppConfig;
+use crate::error::AppError;
+use crate::security::{AccessGuard, SecretRedactor};
+use crate::storage::Storage;
+use crate::telegram::api::TelegramApi;
+use crate::telegram::media::extract_batch_context;
+use crate::telegram::types::{
+    CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message, MessageReactionUpdated,
+    Update,
+};
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use tokio::sync::{Notify, mpsc};
+use tokio::task::JoinHandle;
+use tokio::time::{Duration, sleep};
+use tracing::{error, info, warn};
+
+pub struct BotEngine<T: TelegramApi + 'static> {
+    pub state: Arc<EngineState<T>>,
+    turn_done_notify: Arc<Notify>,
+}
+
+impl<T: TelegramApi + 'static> BotEngine<T> {
+    pub fn new(
+        config: AppConfig,
+        tg: Arc<T>,
+        acp: Arc<AcpClient>,
+        storage: Storage,
+        guard: AccessGuard,
+        redactor: Arc<SecretRedactor>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            state: Arc::new(EngineState::new(config, tg, acp, storage, guard, redactor)),
+            turn_done_notify: Arc::new(Notify::new()),
+        })
+    }
+
+    pub fn start_event_loop(
+        self: &Arc<Self>,
+        mut rx: mpsc::UnboundedReceiver<AcpEvent>,
+    ) -> JoinHandle<()> {
+        let state = Arc::clone(&self.state);
+        tokio::spawn(async move {
+            while let Some(ev) = rx.recv().await {
+                match ev {
+                    AcpEvent::SessionUpdate { session_id, update } => {
+                        apply_meta_update(&state, &session_id, &update).await;
+                        let tx_opt = {
+                            let guard = state.active_turns.lock().await;
+                            guard
+                                .values()
+                                .find(|t| t.session_id == session_id)
+                                .map(|t| t.event_tx.clone())
+                        };
+                        if let Some(tx) = tx_opt {
+                            let _ = tx.send(update);
+                        }
+                    }
+                    AcpEvent::PermissionRequest { rpc_id, params } => {
+                        let target = {
+                            let turns = state.active_turns.lock().await;
+                            turns
+                                .iter()
+                                .find(|(_, t)| t.session_id == params.session_id)
+                                .map(|((cid, tk), _)| (*cid, *tk))
+                        };
+                        let binding_target = match target {
+                            Some(t) => Some(t),
+                            None => {
+                                let bs = state.binding_sessions.lock().await;
+                                bs.iter()
+                                    .find(|(_, sid)| **sid == params.session_id)
+                                    .map(|((cid, tk), _)| (*cid, *tk))
+                            }
+                        };
+                        if let Some((chat_id, thread_key)) = binding_target {
+                            let thread_id = if thread_key == 0 {
+                                None
+                            } else {
+                                Some(thread_key)
+                            };
+                            state
+                                .permissions
+                                .present_request(
+                                    Arc::clone(&state.tg) as Arc<dyn TelegramApi>,
+                                    Arc::clone(&state.acp),
+                                    rpc_id,
+                                    params,
+                                    chat_id,
+                                    thread_id,
+                                    state.config.agy.permission_timeout_secs,
+                                )
+                                .await;
+                        } else {
+                            let _ = state
+                                .acp
+                                .respond_permission(
+                                    rpc_id,
+                                    crate::acp::protocol::PermissionOutcome::Cancelled,
+                                )
+                                .await;
+                        }
+                    }
+                    AcpEvent::ProcessExited { reason } => {
+                        warn!(%reason, "acp process exited");
+                    }
+                }
+            }
+        })
+    }
+
+    pub async fn run_polling(self: &Arc<Self>) -> Result<(), AppError> {
+        let initial_cmds = build_bot_commands(&[]);
+        if let Err(e) = self.state.tg.set_my_commands(&initial_cmds).await {
+            warn!(error = %e, "failed to sync initial bot commands");
+        } else {
+            *self.state.synced_commands.lock().await =
+                initial_cmds.into_iter().map(|c| c.command).collect();
+        }
+
+        let mut offset = self.state.storage.get_last_update_id()?.map(|id| id + 1);
+        let timeout_secs = self.state.config.telegram.poll_timeout_secs;
+
+        let shutdown = shutdown_signal();
+        tokio::pin!(shutdown);
+
+        info!("agy-tg polling started");
+        loop {
+            tokio::select! {
+                _ = &mut shutdown => {
+                    info!("shutdown signal received");
+                    break;
+                }
+                res = self.state.tg.get_updates(offset, timeout_secs) => {
+                    match res {
+                        Ok(updates) => {
+                            for upd in updates {
+                                let next_id = upd.update_id + 1;
+                                offset = Some(next_id);
+                                if let Err(e) = self.state.storage.set_last_update_id(upd.update_id) {
+                                    warn!(error = %e, "failed to persist last_update_id");
+                                }
+                                let engine = Arc::clone(self);
+                                tokio::spawn(async move {
+                                    if let Err(e) = engine.handle_update(upd).await {
+                                        error!(error = %e, "failed handling telegram update");
+                                    }
+                                });
+                            }
+                        }
+                        Err(e) => {
+                            warn!(error = %e, "getUpdates error; backing off");
+                            sleep(Duration::from_secs(2)).await;
+                        }
+                    }
+                }
+            }
+        }
+        self.state.acp.shutdown().await;
+        Ok(())
+    }
+
+    pub async fn handle_update(self: &Arc<Self>, update: Update) -> Result<(), AppError> {
+        if let Some(msg) = update.message {
+            return self.on_message(msg).await;
+        }
+        if let Some(edited) = update.edited_message {
+            return self.on_edited_message(edited).await;
+        }
+        if let Some(cb) = update.callback_query {
+            return self.on_callback_query(cb).await;
+        }
+        if let Some(reaction) = update.message_reaction {
+            return self.on_reaction(reaction).await;
+        }
+        Ok(())
+    }
+
+    async fn on_message(self: &Arc<Self>, msg: Message) -> Result<(), AppError> {
+        let user_id = msg.from.as_ref().map(|u| u.id).unwrap_or(0);
+        let chat_id = msg.chat.id;
+        if !self.state.guard.is_authorized(user_id, chat_id) {
+            let _ = self.state.storage.record_audit(
+                user_id,
+                chat_id,
+                "unauthorized_message",
+                "silently dropped",
+            );
+            return Ok(());
+        }
+
+        let thread_id = msg.message_thread_id;
+        let thread_key = msg.thread_key();
+        let text_trim = msg.text_or_caption().trim().to_owned();
+
+        let awaiting = self
+            .state
+            .awaiting_auth
+            .lock()
+            .await
+            .contains_key(&(chat_id, thread_key));
+        if awaiting && !text_trim.is_empty() && !text_trim.starts_with('/') {
+            return handle_auth_code_input(&self.state, &msg, &text_trim).await;
+        }
+
+        if !msg.has_media() {
+            if let Some(shell_cmd) = text_trim.strip_prefix('!')
+                && !shell_cmd.trim().is_empty()
+            {
+                let _ = handle_bridge_command(&self.state, &msg, "shell", shell_cmd.trim()).await?;
+                return Ok(());
+            }
+            if let Some((cmd, args)) = parse_slash_command(&text_trim) {
+                match handle_bridge_command(&self.state, &msg, &cmd, &args).await? {
+                    CommandDispatch::Handled => return Ok(()),
+                    CommandDispatch::ForwardToAgy(normalized) => {
+                        let blocks = vec![ContentBlock::Text {
+                            text: normalized.clone(),
+                        }];
+                        self.enqueue_or_start_turn(
+                            chat_id,
+                            thread_id,
+                            thread_key,
+                            msg.message_id,
+                            msg.chat.is_group(),
+                            blocks,
+                            normalized,
+                        )
+                        .await;
+                        return Ok(());
+                    }
+                }
+            }
+        }
+
+        if let Some(mgid) = msg.media_group_id.clone() {
+            let seq = {
+                let mut guard = self.state.pending_media_groups.lock().await;
+                let entry = guard
+                    .entry(mgid.clone())
+                    .or_insert_with(|| PendingMediaGroup {
+                        messages: Vec::new(),
+                        seq: 0,
+                    });
+                entry.seq += 1;
+                entry.messages.push(msg);
+                entry.seq
+            };
+            let engine = Arc::clone(self);
+            let wait_ms = self.state.config.telegram.media_group_debounce_ms;
+            tokio::spawn(async move {
+                sleep(Duration::from_millis(wait_ms)).await;
+                let batch = {
+                    let mut guard = engine.state.pending_media_groups.lock().await;
+                    if guard.get(&mgid).map(|g| g.seq) == Some(seq) {
+                        guard.remove(&mgid).map(|g| g.messages)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(msgs) = batch
+                    && let Err(e) = engine.process_message_batch(msgs).await
+                {
+                    error!(error = %e, "media group batch failed");
+                }
+            });
+            return Ok(());
+        }
+
+        let burst_key = (chat_id, thread_key, user_id);
+        let has_burst = self
+            .state
+            .pending_text_bursts
+            .lock()
+            .await
+            .contains_key(&burst_key);
+        if !msg.has_media() && (text_trim.len() >= 1500 || has_burst) {
+            let seq = {
+                let mut guard = self.state.pending_text_bursts.lock().await;
+                let entry = guard.entry(burst_key).or_insert_with(|| PendingTextBurst {
+                    messages: Vec::new(),
+                    seq: 0,
+                });
+                entry.seq += 1;
+                entry.messages.push(msg);
+                entry.seq
+            };
+            let engine = Arc::clone(self);
+            let wait_ms = self.state.config.telegram.text_burst_debounce_ms;
+            tokio::spawn(async move {
+                sleep(Duration::from_millis(wait_ms)).await;
+                let batch = {
+                    let mut guard = engine.state.pending_text_bursts.lock().await;
+                    if guard.get(&burst_key).map(|b| b.seq) == Some(seq) {
+                        guard.remove(&burst_key).map(|b| b.messages)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(msgs) = batch
+                    && let Err(e) = engine.process_message_batch(msgs).await
+                {
+                    error!(error = %e, "text burst batch failed");
+                }
+            });
+            return Ok(());
+        }
+
+        self.process_message_batch(vec![msg]).await
+    }
+
+    pub async fn process_message_batch(
+        self: &Arc<Self>,
+        messages: Vec<Message>,
+    ) -> Result<(), AppError> {
+        let Some(first) = messages.first() else {
+            return Ok(());
+        };
+        let chat_id = first.chat.id;
+        let thread_id = first.message_thread_id;
+        let thread_key = first.thread_key();
+        let is_group = first.chat.is_group();
+        let last_msg_id = messages
+            .last()
+            .map(|m| m.message_id)
+            .unwrap_or(first.message_id);
+
+        let binding = load_binding(&self.state, chat_id, thread_key).await?;
+        let prepared = extract_batch_context(
+            &messages,
+            &self.state.storage,
+            self.state.tg.as_ref(),
+            Path::new(&binding.cwd),
+            &self.state.config.storage.upload_dir,
+            self.state.config.storage.max_upload_mb,
+        )
+        .await?;
+
+        if prepared.prompt_blocks.is_empty() {
+            return Ok(());
+        }
+
+        let _ = self.state.storage.record_message(
+            chat_id,
+            thread_key,
+            last_msg_id,
+            "user",
+            &prepared.plain_text,
+            &prepared.media_summary,
+            &prepared.saved_files,
+        );
+
+        self.enqueue_or_start_turn(
+            chat_id,
+            thread_id,
+            thread_key,
+            last_msg_id,
+            is_group,
+            prepared.prompt_blocks,
+            prepared.plain_text,
+        )
+        .await;
+
+        Ok(())
+    }
+
+    async fn on_edited_message(self: &Arc<Self>, msg: Message) -> Result<(), AppError> {
+        let user_id = msg.from.as_ref().map(|u| u.id).unwrap_or(0);
+        let chat_id = msg.chat.id;
+        if !self.state.guard.is_authorized(user_id, chat_id) {
+            let _ = self.state.storage.record_audit(
+                user_id,
+                chat_id,
+                "unauthorized_edit",
+                "silently dropped",
+            );
+            return Ok(());
+        }
+
+        let thread_id = msg.message_thread_id;
+        let thread_key = msg.thread_key();
+        let new_text = msg.text_or_caption().trim().to_owned();
+        if new_text.is_empty() {
+            return Ok(());
+        }
+
+        let updated_in_queue = {
+            let mut qmap = self.state.queued_prompts.lock().await;
+            if let Some(q) = qmap.get_mut(&(chat_id, thread_key))
+                && let Some(item) = q.iter_mut().find(|i| i.message_id == msg.message_id)
+            {
+                item.plain_text = new_text.clone();
+                item.blocks = vec![ContentBlock::Text {
+                    text: new_text.clone(),
+                }];
+                true
+            } else {
+                false
+            }
+        };
+
+        if updated_in_queue {
+            let _ = self.state.storage.record_message(
+                chat_id,
+                thread_key,
+                msg.message_id,
+                "user",
+                &new_text,
+                "",
+                &[],
+            );
+            send_html(
+                &self.state,
+                chat_id,
+                thread_id,
+                Some(msg.message_id),
+                "✏️ Updated queued message before execution.",
+                None,
+            )
+            .await?;
+            return Ok(());
+        }
+
+        let old = self.state.storage.get_message(chat_id, msg.message_id)?;
+        let _ = self.state.storage.record_message(
+            chat_id,
+            thread_key,
+            msg.message_id,
+            "user",
+            &new_text,
+            "",
+            &[],
+        );
+
+        let contextual = match old {
+            Some(prev) if !prev.text_content.trim().is_empty() => format!(
+                "[User edited message #{} (earlier text: \"{}\") to:]\n{}",
+                msg.message_id,
+                prev.text_content.trim(),
+                new_text
+            ),
+            _ => format!(
+                "[User edited message #{} to:]\n{}",
+                msg.message_id, new_text
+            ),
+        };
+
+        self.enqueue_or_start_turn(
+            chat_id,
+            thread_id,
+            thread_key,
+            msg.message_id,
+            msg.chat.is_group(),
+            vec![ContentBlock::Text {
+                text: contextual.clone(),
+            }],
+            contextual,
+        )
+        .await;
+
+        Ok(())
+    }
+
+    async fn on_callback_query(self: &Arc<Self>, cb: CallbackQuery) -> Result<(), AppError> {
+        let chat_id = cb.message.as_ref().map(|m| m.chat.id).unwrap_or(0);
+        let user_id = cb.from.id;
+        if !self.state.guard.is_authorized(user_id, chat_id) {
+            let _ = self.state.storage.record_audit(
+                user_id,
+                chat_id,
+                "unauthorized_callback",
+                "silently dropped",
+            );
+            return Ok(());
+        }
+        let is_group = cb
+            .message
+            .as_ref()
+            .map(|m| m.chat.is_group())
+            .unwrap_or(false);
+
+        match handle_callback_query(&self.state, &cb).await? {
+            CallbackOutcome::Done => {}
+            CallbackOutcome::EnqueuePrompt {
+                chat_id,
+                thread_id,
+                thread_key,
+                blocks,
+                plain_text,
+            } => {
+                self.enqueue_or_start_turn(
+                    chat_id, thread_id, thread_key, 0, is_group, blocks, plain_text,
+                )
+                .await;
+            }
+            CallbackOutcome::InterruptAndRun {
+                chat_id,
+                thread_key,
+            } => {
+                let active = self
+                    .state
+                    .active_turns
+                    .lock()
+                    .await
+                    .get(&(chat_id, thread_key))
+                    .cloned();
+                if let Some(turn) = active {
+                    turn.cancel_requested.store(true, Ordering::SeqCst);
+                    let _ = self.state.acp.cancel(&turn.session_id).await;
+                    self.state
+                        .permissions
+                        .cancel_for_session(
+                            self.state.tg.as_ref(),
+                            &self.state.acp,
+                            &turn.session_id,
+                        )
+                        .await;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn on_reaction(
+        self: &Arc<Self>,
+        reaction: MessageReactionUpdated,
+    ) -> Result<(), AppError> {
+        let user_id = reaction.user.as_ref().map(|u| u.id).unwrap_or(0);
+        if !self.state.guard.is_authorized(user_id, reaction.chat.id) {
+            return Ok(());
+        }
+        let is_stop = reaction
+            .new_reaction
+            .iter()
+            .any(|r| matches!(r.emoji.as_deref(), Some("🛑") | Some("❌") | Some("⛔")));
+        if !is_stop {
+            return Ok(());
+        }
+        let target = {
+            let guard = self.state.active_turns.lock().await;
+            guard
+                .values()
+                .find(|t| t.placeholder_msg_id == Some(reaction.message_id))
+                .cloned()
+        };
+        if let Some(turn) = target {
+            turn.cancel_requested.store(true, Ordering::SeqCst);
+            let _ = self.state.acp.cancel(&turn.session_id).await;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn enqueue_or_start_turn(
+        self: &Arc<Self>,
+        chat_id: i64,
+        thread_id: Option<i64>,
+        thread_key: i64,
+        message_id: i64,
+        is_group: bool,
+        blocks: Vec<ContentBlock>,
+        plain_text: String,
+    ) {
+        let item = make_queued_item(message_id, thread_id, blocks, plain_text);
+        let to_spawn = {
+            let mut workers = self.state.active_workers.lock().await;
+            if !workers.insert((chat_id, thread_key)) {
+                let mut qmap = self.state.queued_prompts.lock().await;
+                qmap.entry((chat_id, thread_key))
+                    .or_default()
+                    .push_back(item);
+                None
+            } else {
+                Some(item)
+            }
+        };
+        let Some(item) = to_spawn else {
+            let markup = InlineKeyboardMarkup {
+                inline_keyboard: vec![vec![InlineKeyboardButton::callback(
+                    "⚡ Interrupt & Send Now",
+                    "cb:interrupt_now",
+                )]],
+            };
+            let _ = send_html(
+                &self.state,
+                chat_id,
+                thread_id,
+                if message_id > 0 {
+                    Some(message_id)
+                } else {
+                    None
+                },
+                "📥 <b>Queued</b> (agent turn is active).",
+                Some(markup),
+            )
+            .await;
+            return;
+        };
+
+        let state = Arc::clone(&self.state);
+        let notify = Arc::clone(&self.turn_done_notify);
+        tokio::spawn(async move {
+            run_turn_worker(
+                state, notify, chat_id, thread_id, thread_key, is_group, item,
+            )
+            .await;
+        });
+    }
+
+    pub async fn wait_until_idle(&self, chat_id: i64, thread_key: i64) {
+        loop {
+            let worker_active = self
+                .state
+                .active_workers
+                .lock()
+                .await
+                .contains(&(chat_id, thread_key));
+            let active = worker_active
+                || self
+                    .state
+                    .active_turns
+                    .lock()
+                    .await
+                    .contains_key(&(chat_id, thread_key));
+            let queued = self
+                .state
+                .queued_prompts
+                .lock()
+                .await
+                .get(&(chat_id, thread_key))
+                .map(|q| !q.is_empty())
+                .unwrap_or(false);
+            if !active && !queued {
+                break;
+            }
+            self.turn_done_notify.notified().await;
+        }
+    }
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
+    }
+}

@@ -1,0 +1,529 @@
+use crate::acp::protocol::{SessionUpdate, ToolCallPayload};
+use crate::config::{TableMode, Verbosity};
+use crate::error::AppError;
+use crate::markdown::chunker::chunk_telegram_html;
+use crate::markdown::{
+    CapturedTable, RenderOptions, escape_html, format_plan_checklist, format_thinking_block,
+    format_tokens, format_tool_block, render_markdown_to_telegram,
+};
+use crate::telegram::api::TelegramApi;
+use crate::telegram::types::{
+    EditMessageTextParams, InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions,
+    SendMessageParams,
+};
+use lru::LruCache;
+use serde_json::Value;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
+use tokio::sync::Mutex;
+use tokio::time::{Duration, Instant};
+
+#[derive(Debug, Clone)]
+pub struct ToolState {
+    pub id: String,
+    pub title: String,
+    pub kind: String,
+    pub status: String,
+    pub detail: Option<String>,
+}
+
+pub struct FinalizedTurn {
+    pub plain_summary: String,
+    pub primary_message_id: Option<i64>,
+    pub captured_tables: Vec<CapturedTable>,
+}
+
+pub struct TurnStreamer {
+    pub thought_text: String,
+    pub answer_text: String,
+    pub tools: Vec<ToolState>,
+    pub plan_entries: Vec<(String, String)>,
+    pub usage: Option<(u64, u64)>,
+    pub started_at: Instant,
+    pub placeholder_msg_id: Option<i64>,
+    last_edit_at: Option<Instant>,
+    last_hash: u64,
+}
+
+impl TurnStreamer {
+    pub fn new() -> Self {
+        Self {
+            thought_text: String::new(),
+            answer_text: String::new(),
+            tools: Vec::new(),
+            plan_entries: Vec::new(),
+            usage: None,
+            started_at: Instant::now(),
+            placeholder_msg_id: None,
+            last_edit_at: None,
+            last_hash: 0,
+        }
+    }
+
+    pub async fn start_placeholder(
+        &mut self,
+        tg: &dyn TelegramApi,
+        chat_id: i64,
+        thread_id: Option<i64>,
+        reply_to: Option<i64>,
+        turn_id: u64,
+    ) -> Result<(), AppError> {
+        let markup = stop_keyboard(turn_id);
+        let msg = tg
+            .send_message(SendMessageParams {
+                chat_id,
+                message_thread_id: thread_id,
+                reply_to_message_id: reply_to,
+                text: "⏳ <b>Thinking…</b>".to_owned(),
+                parse_mode: Some("HTML".to_owned()),
+                link_preview_options: Some(LinkPreviewOptions { is_disabled: true }),
+                reply_markup: Some(markup),
+            })
+            .await?;
+        self.placeholder_msg_id = Some(msg.message_id);
+        Ok(())
+    }
+
+    pub fn apply_update(&mut self, update: SessionUpdate) {
+        match update {
+            SessionUpdate::AgentThoughtChunk { text } => {
+                self.thought_text.push_str(&text);
+            }
+            SessionUpdate::AgentMessageChunk { text } => {
+                self.answer_text.push_str(&text);
+            }
+            SessionUpdate::ToolCall(tc) => {
+                self.upsert_tool(tc);
+            }
+            SessionUpdate::ToolCallUpdate(tc) => {
+                self.upsert_tool(tc);
+            }
+            SessionUpdate::Plan { entries } => {
+                self.plan_entries = entries.into_iter().map(|e| (e.content, e.status)).collect();
+            }
+            SessionUpdate::UsageUpdate { used, size } => {
+                self.usage = Some((used, size));
+            }
+            _ => {}
+        }
+    }
+
+    fn upsert_tool(&mut self, tc: ToolCallPayload) {
+        let detail = extract_tool_detail(&tc);
+        if let Some(existing) = self.tools.iter_mut().find(|t| t.id == tc.tool_call_id) {
+            if !tc.title.is_empty() {
+                existing.title = tc.title;
+            }
+            if !tc.kind.is_empty() {
+                existing.kind = tc.kind;
+            }
+            if !tc.status.is_empty() {
+                existing.status = tc.status;
+            }
+            if detail.is_some() {
+                existing.detail = detail;
+            }
+        } else {
+            let title = if tc.title.is_empty() {
+                if tc.kind.is_empty() {
+                    "tool".to_owned()
+                } else {
+                    tc.kind.clone()
+                }
+            } else {
+                tc.title
+            };
+            let status = if tc.status.is_empty() {
+                "in_progress".to_owned()
+            } else {
+                tc.status
+            };
+            self.tools.push(ToolState {
+                id: tc.tool_call_id,
+                title,
+                kind: tc.kind,
+                status,
+                detail,
+            });
+        }
+    }
+
+    pub async fn flush_if_due(
+        &mut self,
+        tg: &dyn TelegramApi,
+        chat_id: i64,
+        verbosity: Verbosity,
+        min_interval: Duration,
+        turn_id: u64,
+    ) {
+        let Some(msg_id) = self.placeholder_msg_id else {
+            return;
+        };
+        let now = Instant::now();
+        let due = match self.last_edit_at {
+            None => now.duration_since(self.started_at) >= Duration::from_millis(350),
+            Some(prev) => now.duration_since(prev) >= min_interval,
+        };
+        if !due {
+            return;
+        }
+
+        let preview = self.build_live_preview_html(verbosity);
+        let h = hash_str(&preview);
+        if h == self.last_hash {
+            return;
+        }
+        self.last_edit_at = Some(now);
+        self.last_hash = h;
+
+        let _ = tg
+            .edit_message_text(EditMessageTextParams {
+                chat_id,
+                message_id: msg_id,
+                text: preview,
+                parse_mode: Some("HTML".to_owned()),
+                link_preview_options: Some(LinkPreviewOptions { is_disabled: true }),
+                reply_markup: Some(stop_keyboard(turn_id)),
+            })
+            .await;
+    }
+
+    fn build_live_preview_html(&self, verbosity: Verbosity) -> String {
+        let mut parts = Vec::new();
+        let elapsed = self.started_at.elapsed().as_secs_f32();
+
+        if verbosity != Verbosity::Low && !self.thought_text.trim().is_empty() {
+            let tail = tail_chars(self.thought_text.trim(), 500);
+            parts.push(format_thinking_block(&tail, true));
+        }
+
+        if !self.plan_entries.is_empty() {
+            parts.push(format_plan_checklist(&self.plan_entries));
+        }
+
+        if !self.tools.is_empty() {
+            if verbosity == Verbosity::Low {
+                let done = self
+                    .tools
+                    .iter()
+                    .filter(|t| matches!(t.status.as_str(), "completed" | "done" | "succeeded"))
+                    .count();
+                parts.push(format!(
+                    "<blockquote>⚙️ Tools: {done}/{} completed</blockquote>",
+                    self.tools.len()
+                ));
+            } else {
+                let recent: Vec<&ToolState> = self.tools.iter().rev().take(4).collect();
+                for t in recent.into_iter().rev() {
+                    let detail = if verbosity == Verbosity::High {
+                        t.detail.as_deref()
+                    } else {
+                        None
+                    };
+                    parts.push(format_tool_block(&t.title, &t.status, detail, true));
+                }
+            }
+        }
+
+        if !self.answer_text.trim().is_empty() {
+            let tail_md = tail_chars(self.answer_text.trim(), 2400);
+            let rendered = render_markdown_to_telegram(
+                &tail_md,
+                &RenderOptions {
+                    table_mode: TableMode::Cards,
+                    max_box_width: 48,
+                    max_utf16: 3100,
+                },
+            );
+            if let Some(first) = rendered.html_chunks.last() {
+                parts.push(first.clone());
+            }
+        } else if parts.is_empty() {
+            parts.push("⏳ <b>Thinking…</b>".to_owned());
+        }
+
+        parts.push(format!("<i>⏳ Streaming… ({elapsed:.1}s)</i>"));
+        let joined = parts.join("\n\n");
+        let safe = chunk_telegram_html(&joined, 3850);
+        safe.into_iter()
+            .next()
+            .unwrap_or_else(|| "⏳ <b>Thinking…</b>".to_owned())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn finalize(
+        &mut self,
+        tg: &dyn TelegramApi,
+        chat_id: i64,
+        thread_id: Option<i64>,
+        reply_to: Option<i64>,
+        render_opts: &RenderOptions,
+        verbosity: Verbosity,
+        model_label: &str,
+        mode_label: &str,
+        stop_reason: &str,
+        table_cache: &Arc<Mutex<LruCache<String, CapturedTable>>>,
+        enable_png_button: bool,
+    ) -> Result<FinalizedTurn, AppError> {
+        let mut sections = Vec::new();
+
+        if verbosity != Verbosity::Low && !self.thought_text.trim().is_empty() {
+            let max_thought = if verbosity == Verbosity::High {
+                2500
+            } else {
+                900
+            };
+            let trimmed = tail_chars(self.thought_text.trim(), max_thought);
+            sections.push(format_thinking_block(&trimmed, true));
+        }
+
+        if !self.plan_entries.is_empty() {
+            sections.push(format_plan_checklist(&self.plan_entries));
+        }
+
+        if verbosity != Verbosity::Low && !self.tools.is_empty() {
+            let tool_limit = if verbosity == Verbosity::High { 20 } else { 8 };
+            let start = self.tools.len().saturating_sub(tool_limit);
+            let mut summary_lines = Vec::new();
+            for t in &self.tools[start..] {
+                if verbosity == Verbosity::High {
+                    sections.push(format_tool_block(
+                        &t.title,
+                        &t.status,
+                        t.detail.as_deref(),
+                        true,
+                    ));
+                } else {
+                    let icon = match t.status.to_ascii_lowercase().as_str() {
+                        "completed" | "done" | "succeeded" => "✅",
+                        "failed" | "error" => "❌",
+                        "cancelled" | "canceled" => "⏹",
+                        _ => "⚙️",
+                    };
+                    summary_lines.push(format!("{icon} {}", escape_html(&t.title)));
+                }
+            }
+            if !summary_lines.is_empty() {
+                sections.push(format!(
+                    "<blockquote expandable>⚙️ <b>Tools ({})</b>\n{}</blockquote>",
+                    self.tools.len(),
+                    summary_lines.join("\n")
+                ));
+            }
+        }
+
+        let answer_trimmed = self.answer_text.trim();
+        let rendered = if answer_trimmed.is_empty() {
+            render_markdown_to_telegram("*(No text output)*", render_opts)
+        } else {
+            render_markdown_to_telegram(answer_trimmed, render_opts)
+        };
+
+        let prefix_html = sections.join("\n\n");
+        let mut full_html = String::new();
+        if !prefix_html.is_empty() {
+            full_html.push_str(&prefix_html);
+            full_html.push_str("\n\n");
+        }
+        full_html.push_str(&rendered.html_chunks.join("\n\n"));
+
+        let elapsed = self.started_at.elapsed().as_secs_f32();
+        let status_icon = if stop_reason == "cancelled" {
+            "⏹"
+        } else {
+            "✓"
+        };
+        let ctx_part = match self.usage {
+            Some((used, size)) if size > 0 => {
+                format!(" · {}/{} ctx", format_tokens(used), format_tokens(size))
+            }
+            _ => String::new(),
+        };
+        let tool_part = if verbosity == Verbosity::Low && !self.tools.is_empty() {
+            format!(" · {} tools", self.tools.len())
+        } else {
+            String::new()
+        };
+        let footer = format!(
+            "\n\n<i>{status_icon} {elapsed:.1}s{ctx_part}{tool_part} · {} · {}</i>",
+            escape_html(model_label),
+            escape_html(mode_label)
+        );
+        full_html.push_str(&footer);
+
+        let chunks = chunk_telegram_html(&full_html, render_opts.max_utf16);
+        let chunks = if chunks.is_empty() {
+            vec!["<i>✓ Done</i>".to_owned()]
+        } else {
+            chunks
+        };
+
+        if !rendered.tables.is_empty() {
+            let mut cache = table_cache.lock().await;
+            for t in &rendered.tables {
+                cache.put(t.id.clone(), t.clone());
+            }
+        }
+
+        let table_markup = if enable_png_button
+            && render_opts.table_mode != TableMode::Image
+            && !rendered.tables.is_empty()
+        {
+            let buttons: Vec<InlineKeyboardButton> = rendered
+                .tables
+                .iter()
+                .take(4)
+                .enumerate()
+                .map(|(i, t)| {
+                    let label = if rendered.tables.len() == 1 {
+                        "🖼 Table PNG".to_owned()
+                    } else {
+                        format!("🖼 Table #{} PNG", i + 1)
+                    };
+                    InlineKeyboardButton::callback(label, format!("cb:tbl:{}", t.id))
+                })
+                .collect();
+            Some(InlineKeyboardMarkup {
+                inline_keyboard: vec![buttons],
+            })
+        } else {
+            None
+        };
+
+        let last_idx = chunks.len() - 1;
+        let mut primary_message_id = self.placeholder_msg_id;
+
+        for (idx, chunk) in chunks.into_iter().enumerate() {
+            let markup = if idx == last_idx {
+                table_markup.clone()
+            } else {
+                None
+            };
+            if idx == 0
+                && let Some(msg_id) = self.placeholder_msg_id
+            {
+                let edit_res = tg
+                    .edit_message_text(EditMessageTextParams {
+                        chat_id,
+                        message_id: msg_id,
+                        text: chunk.clone(),
+                        parse_mode: Some("HTML".to_owned()),
+                        link_preview_options: Some(LinkPreviewOptions { is_disabled: true }),
+                        reply_markup: markup.clone(),
+                    })
+                    .await;
+                if edit_res.is_ok() {
+                    continue;
+                }
+            }
+            let sent = tg
+                .send_message(SendMessageParams {
+                    chat_id,
+                    message_thread_id: thread_id,
+                    reply_to_message_id: reply_to,
+                    text: chunk,
+                    parse_mode: Some("HTML".to_owned()),
+                    link_preview_options: Some(LinkPreviewOptions { is_disabled: true }),
+                    reply_markup: markup,
+                })
+                .await?;
+            if idx == 0 {
+                primary_message_id = Some(sent.message_id);
+            }
+        }
+
+        #[cfg(feature = "table-image")]
+        if render_opts.table_mode == TableMode::Image && !rendered.tables.is_empty() {
+            for (i, t) in rendered.tables.iter().take(4).enumerate() {
+                if let Ok(png) = crate::markdown::table_image::render_table_png(t) {
+                    let fname = format!("table_{}.png", i + 1);
+                    let cap = format!("🖼 Table #{}", i + 1);
+                    let _ = tg
+                        .send_photo(
+                            chat_id,
+                            thread_id,
+                            primary_message_id,
+                            &fname,
+                            png,
+                            Some(&cap),
+                            None,
+                        )
+                        .await;
+                }
+            }
+        }
+
+        Ok(FinalizedTurn {
+            plain_summary: answer_trimmed.to_owned(),
+            primary_message_id,
+            captured_tables: rendered.tables,
+        })
+    }
+}
+
+impl Default for TurnStreamer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn stop_keyboard(turn_id: u64) -> InlineKeyboardMarkup {
+    InlineKeyboardMarkup {
+        inline_keyboard: vec![vec![InlineKeyboardButton::callback(
+            "⏹ Stop",
+            format!("cb:cancel:{turn_id}"),
+        )]],
+    }
+}
+
+fn extract_tool_detail(tc: &ToolCallPayload) -> Option<String> {
+    if let Some(out) = &tc.raw_output {
+        let s = compact_json_value(out, 600);
+        if !s.is_empty() {
+            return Some(s);
+        }
+    }
+    if let Some(inp) = &tc.raw_input {
+        let s = compact_json_value(inp, 400);
+        if !s.is_empty() {
+            return Some(s);
+        }
+    }
+    if let Some(content) = &tc.content {
+        let s = compact_json_value(content, 500);
+        if !s.is_empty() {
+            return Some(s);
+        }
+    }
+    None
+}
+
+fn compact_json_value(v: &Value, max_chars: usize) -> String {
+    let raw = match v {
+        Value::String(s) => s.clone(),
+        Value::Null => String::new(),
+        other => serde_json::to_string_pretty(other).unwrap_or_default(),
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "{}" || trimmed == "[]" {
+        return String::new();
+    }
+    tail_chars(trimmed, max_chars)
+}
+
+fn tail_chars(s: &str, max_chars: usize) -> String {
+    let count = s.chars().count();
+    if count <= max_chars {
+        return s.to_owned();
+    }
+    let skip = count - max_chars;
+    let tail: String = s.chars().skip(skip).collect();
+    format!("…{tail}")
+}
+
+fn hash_str(s: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    s.hash(&mut hasher);
+    hasher.finish()
+}

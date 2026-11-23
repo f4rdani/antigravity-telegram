@@ -1,0 +1,9 @@
+/target
+*.db
+*.db-wal
+*.db-shm
+.env
+env
+config.local.toml
+*.log
+.agy-tg-uploads/
