@@ -332,3 +332,110 @@ fn read_mem_summary() -> Option<String> {
     let total_gb = total_kb as f64 / (1024.0 * 1024.0);
     Some(format!("{used_gb:.1} / {total_gb:.1} GiB used"))
 }
+
+pub fn format_usage_html(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "<b>📈 agy Usage / Quota</b>\n<i>No quota data returned.</i>".to_owned();
+    }
+
+    struct UsageRow {
+        metric: String,
+        pct: f64,
+        reset: String,
+    }
+    let mut groups: Vec<(String, Vec<UsageRow>)> = Vec::new();
+    let mut parsed_any = false;
+    let mut all_tsv = true;
+
+    for line in trimmed.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let cols: Vec<&str> = line.split('\t').collect();
+        if cols.len() != 4 {
+            all_tsv = false;
+            break;
+        }
+        let Some(pct_num_s) = cols[2].trim().strip_suffix('%') else {
+            all_tsv = false;
+            break;
+        };
+        let Ok(pct) = pct_num_s.trim().parse::<f64>() else {
+            all_tsv = false;
+            break;
+        };
+        let group = cols[0].trim().to_owned();
+        let metric = cols[1].trim().to_owned();
+        let reset = format_usage_reset_time(cols[3].trim());
+        let row = UsageRow { metric, pct, reset };
+        if let Some((_, rows)) = groups.iter_mut().find(|(g, _)| *g == group) {
+            rows.push(row);
+        } else {
+            groups.push((group, vec![row]));
+        }
+        parsed_any = true;
+    }
+
+    if !all_tsv || !parsed_any {
+        let clipped: String = trimmed.chars().take(3400).collect();
+        return format!(
+            "<b>📈 agy Usage / Quota</b>\n<pre>{}</pre>",
+            escape_html(&clipped)
+        );
+    }
+
+    let mut out = String::from("<b>📈 agy Usage / Quota</b>");
+    for (group, rows) in groups {
+        out.push_str(&format!("\n\n<b>{}</b>", escape_html(&group)));
+        for row in rows {
+            let bar = render_usage_bar(row.pct);
+            let pct_label = if (row.pct - row.pct.round()).abs() < 0.05 {
+                format!("{:.0}%", row.pct.round())
+            } else {
+                format!("{:.1}%", row.pct)
+            };
+            out.push_str(&format!(
+                "\n• <b>{}:</b> <code>[{bar}]</code> <b>{pct_label}</b>",
+                escape_html(&row.metric)
+            ));
+            if !row.reset.is_empty() {
+                out.push_str(&format!(
+                    "\n  Reset: <code>{}</code>",
+                    escape_html(&row.reset)
+                ));
+            }
+        }
+    }
+    out
+}
+
+fn render_usage_bar(pct: f64) -> String {
+    let width = 16usize;
+    let filled = ((pct / 100.0) * width as f64)
+        .round()
+        .clamp(0.0, width as f64) as usize;
+    let empty = width - filled;
+    format!("{}{}", "█".repeat(filled), "░".repeat(empty))
+}
+
+fn format_usage_reset_time(iso: &str) -> String {
+    let trimmed = iso.trim();
+    if let Some((date, rest)) = trimmed.split_once('T')
+        && trimmed.ends_with('Z')
+    {
+        let hm: String = rest
+            .trim_end_matches('Z')
+            .split('.')
+            .next()
+            .unwrap_or("")
+            .chars()
+            .take(5)
+            .collect();
+        if !hm.is_empty() {
+            return format!("{date} {hm} UTC");
+        }
+    }
+    trimmed.to_owned()
+}

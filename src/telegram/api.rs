@@ -30,6 +30,12 @@ pub trait TelegramApi: Send + Sync {
         &self,
         params: EditMessageTextParams,
     ) -> Result<Option<Message>, AppError>;
+    async fn edit_message_preview(
+        &self,
+        params: EditMessageTextParams,
+    ) -> Result<Option<Message>, AppError> {
+        self.edit_message_text(params).await
+    }
     async fn delete_message(&self, chat_id: i64, message_id: i64) -> Result<(), AppError>;
     async fn send_chat_action(
         &self,
@@ -78,6 +84,7 @@ pub struct ReqwestTelegramApi {
     token: SecretString,
     redactor: Arc<SecretRedactor>,
     chat_last_send: Mutex<HashMap<i64, Instant>>,
+    chat_backoff_until: Mutex<HashMap<i64, Instant>>,
 }
 
 impl ReqwestTelegramApi {
@@ -101,6 +108,7 @@ impl ReqwestTelegramApi {
             token,
             redactor,
             chat_last_send: Mutex::new(HashMap::new()),
+            chat_backoff_until: Mutex::new(HashMap::new()),
         })
     }
 
@@ -140,10 +148,47 @@ impl ReqwestTelegramApi {
         guard.insert(chat_id, now);
     }
 
+    async fn record_chat_backoff(&self, chat_id: i64, retry_after: u64) {
+        let until = Instant::now() + Duration::from_secs(retry_after.max(1));
+        let mut guard = self.chat_backoff_until.lock().await;
+        guard
+            .entry(chat_id)
+            .and_modify(|prev| {
+                if until > *prev {
+                    *prev = until;
+                }
+            })
+            .or_insert(until);
+    }
+
+    async fn chat_backoff_remaining(&self, chat_id: i64) -> Option<Duration> {
+        let guard = self.chat_backoff_until.lock().await;
+        guard
+            .get(&chat_id)
+            .copied()
+            .and_then(|until| until.checked_duration_since(Instant::now()))
+    }
+
+    async fn wait_chat_backoff(&self, chat_id: i64) {
+        if let Some(rem) = self.chat_backoff_remaining(chat_id).await {
+            tokio::time::sleep(rem.min(Duration::from_secs(35))).await;
+        }
+    }
+
     async fn post_json<P: Serialize, R: DeserializeOwned>(
         &self,
         method: &str,
         body: &P,
+    ) -> Result<R, AppError> {
+        self.post_json_with_retry(method, body, None, 3).await
+    }
+
+    async fn post_json_with_retry<P: Serialize, R: DeserializeOwned>(
+        &self,
+        method: &str,
+        body: &P,
+        chat_id: Option<i64>,
+        max_429_retries: u8,
     ) -> Result<R, AppError> {
         let url = self.endpoint(method);
         let mut attempts = 0u8;
@@ -185,17 +230,74 @@ impl ReqwestTelegramApi {
                 .description
                 .unwrap_or_else(|| "unknown telegram api error".to_owned());
             let code = parsed.error_code.unwrap_or(status);
-            if code == 429 && attempts <= 3 {
-                let wait_secs = retry_after.unwrap_or(2).min(30) + 1;
-                warn!(%method, wait_secs, "telegram rate limited; sleeping");
-                tokio::time::sleep(Duration::from_secs(wait_secs)).await;
-                continue;
+            if code == 429 {
+                if let Some(cid) = chat_id {
+                    self.record_chat_backoff(cid, retry_after.unwrap_or(2))
+                        .await;
+                }
+                if attempts <= max_429_retries {
+                    let wait_secs = retry_after.unwrap_or(2).min(30) + 1;
+                    warn!(%method, wait_secs, "telegram rate limited; sleeping");
+                    tokio::time::sleep(Duration::from_secs(wait_secs)).await;
+                    continue;
+                }
             }
             return Err(AppError::TelegramApi {
                 status: code,
                 description: self.redactor.redact(&desc),
                 retry_after,
             });
+        }
+    }
+
+    async fn edit_message_inner(
+        &self,
+        params: EditMessageTextParams,
+        max_429_retries: u8,
+    ) -> Result<Option<Message>, AppError> {
+        let cid = params.chat_id;
+        match self
+            .post_json_with_retry::<_, Message>(
+                "editMessageText",
+                &params,
+                Some(cid),
+                max_429_retries,
+            )
+            .await
+        {
+            Ok(msg) => Ok(Some(msg)),
+            Err(AppError::TelegramApi {
+                status: 400,
+                ref description,
+                ..
+            }) if description.contains("message is not modified") => Ok(None),
+            Err(AppError::TelegramApi {
+                status: 400,
+                ref description,
+                ..
+            }) if description.contains("parse entities") => {
+                let mut plain = params;
+                plain.parse_mode = None;
+                plain.text = strip_html_tags(&plain.text);
+                match self
+                    .post_json_with_retry::<_, Message>(
+                        "editMessageText",
+                        &plain,
+                        Some(cid),
+                        max_429_retries,
+                    )
+                    .await
+                {
+                    Ok(msg) => Ok(Some(msg)),
+                    Err(AppError::TelegramApi {
+                        status: 400,
+                        ref description,
+                        ..
+                    }) if description.contains("message is not modified") => Ok(None),
+                    Err(e) => Err(e),
+                }
+            }
+            Err(e) => Err(e),
         }
     }
 }
@@ -268,8 +370,13 @@ impl TelegramApi for ReqwestTelegramApi {
     }
 
     async fn send_message(&self, params: SendMessageParams) -> Result<Message, AppError> {
-        self.pace_chat(params.chat_id).await;
-        match self.post_json("sendMessage", &params).await {
+        let cid = params.chat_id;
+        self.wait_chat_backoff(cid).await;
+        self.pace_chat(cid).await;
+        match self
+            .post_json_with_retry("sendMessage", &params, Some(cid), 3)
+            .await
+        {
             Ok(msg) => Ok(msg),
             Err(AppError::TelegramApi {
                 status: 400,
@@ -279,7 +386,8 @@ impl TelegramApi for ReqwestTelegramApi {
                 let mut plain = params;
                 plain.parse_mode = None;
                 plain.text = strip_html_tags(&plain.text);
-                self.post_json("sendMessage", &plain).await
+                self.post_json_with_retry("sendMessage", &plain, Some(cid), 3)
+                    .await
             }
             Err(e) => Err(e),
         }
@@ -289,47 +397,33 @@ impl TelegramApi for ReqwestTelegramApi {
         &self,
         params: EditMessageTextParams,
     ) -> Result<Option<Message>, AppError> {
+        self.wait_chat_backoff(params.chat_id).await;
         self.pace_chat(params.chat_id).await;
-        match self
-            .post_json::<_, Message>("editMessageText", &params)
-            .await
-        {
-            Ok(msg) => Ok(Some(msg)),
-            Err(AppError::TelegramApi {
-                status: 400,
-                ref description,
-                ..
-            }) if description.contains("message is not modified") => Ok(None),
-            Err(AppError::TelegramApi {
-                status: 400,
-                ref description,
-                ..
-            }) if description.contains("parse entities") => {
-                let mut plain = params;
-                plain.parse_mode = None;
-                plain.text = strip_html_tags(&plain.text);
-                match self
-                    .post_json::<_, Message>("editMessageText", &plain)
-                    .await
-                {
-                    Ok(msg) => Ok(Some(msg)),
-                    Err(AppError::TelegramApi {
-                        status: 400,
-                        ref description,
-                        ..
-                    }) if description.contains("message is not modified") => Ok(None),
-                    Err(e) => Err(e),
-                }
-            }
-            Err(e) => Err(e),
+        self.edit_message_inner(params, 3).await
+    }
+
+    async fn edit_message_preview(
+        &self,
+        params: EditMessageTextParams,
+    ) -> Result<Option<Message>, AppError> {
+        if let Some(rem) = self.chat_backoff_remaining(params.chat_id).await {
+            return Err(AppError::TelegramApi {
+                status: 429,
+                description: "Too Many Requests: active chat backoff".to_owned(),
+                retry_after: Some(rem.as_secs().max(1)),
+            });
         }
+        self.pace_chat(params.chat_id).await;
+        self.edit_message_inner(params, 0).await
     }
 
     async fn delete_message(&self, chat_id: i64, message_id: i64) -> Result<(), AppError> {
         let _: bool = self
-            .post_json(
+            .post_json_with_retry(
                 "deleteMessage",
                 &json!({ "chat_id": chat_id, "message_id": message_id }),
+                Some(chat_id),
+                1,
             )
             .await?;
         Ok(())
@@ -341,11 +435,16 @@ impl TelegramApi for ReqwestTelegramApi {
         thread_id: Option<i64>,
         action: &str,
     ) -> Result<(), AppError> {
+        if self.chat_backoff_remaining(chat_id).await.is_some() {
+            return Ok(());
+        }
         let mut body = json!({ "chat_id": chat_id, "action": action });
         if let Some(tid) = thread_id {
             body["message_thread_id"] = json!(tid);
         }
-        let _: bool = self.post_json("sendChatAction", &body).await?;
+        let _: bool = self
+            .post_json_with_retry("sendChatAction", &body, Some(chat_id), 0)
+            .await?;
         Ok(())
     }
 

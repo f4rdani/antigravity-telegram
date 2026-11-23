@@ -11,6 +11,12 @@ enum ListKind {
     Ordered(u64),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DetailsKind {
+    ExpandableQuote,
+    Spoiler,
+}
+
 struct TableBuilder {
     alignments: Vec<TableAlignment>,
     headers_plain: Vec<String>,
@@ -64,6 +70,8 @@ pub fn compile_to_raw_html(md: &str, opts: &RenderOptions) -> (String, Vec<Captu
     let mut code_buf = String::new();
     let mut code_lang = String::new();
     let mut blockquote_depth = 0usize;
+    let mut details_stack: Vec<DetailsKind> = Vec::new();
+    let mut summary_open = false;
     let mut link_stack: Vec<bool> = Vec::new();
     let mut active_table: Option<TableBuilder> = None;
     let mut in_table_cell = false;
@@ -90,11 +98,11 @@ pub fn compile_to_raw_html(md: &str, opts: &RenderOptions) -> (String, Vec<Captu
                 Tag::BlockQuote(kind) => {
                     if blockquote_depth == 0 {
                         ensure_block_sep(&mut out);
+                        out.push_str("<blockquote>");
                     } else if !out.ends_with('\n') {
                         out.push('\n');
                     }
                     blockquote_depth += 1;
-                    out.push_str("<blockquote>");
                     if let Some(k) = kind {
                         let label = match k {
                             BlockQuoteKind::Note => "ℹ️ <b>Note</b>\n",
@@ -248,10 +256,14 @@ pub fn compile_to_raw_html(md: &str, opts: &RenderOptions) -> (String, Vec<Captu
                 }
                 TagEnd::BlockQuote(_) => {
                     blockquote_depth = blockquote_depth.saturating_sub(1);
-                    while out.ends_with('\n') {
-                        out.pop();
+                    if blockquote_depth == 0 {
+                        while out.ends_with('\n') {
+                            out.pop();
+                        }
+                        out.push_str("</blockquote>\n");
+                    } else if !out.ends_with('\n') {
+                        out.push('\n');
                     }
-                    out.push_str("</blockquote>\n");
                 }
                 TagEnd::CodeBlock => {
                     in_code_block = false;
@@ -433,7 +445,13 @@ pub fn compile_to_raw_html(md: &str, opts: &RenderOptions) -> (String, Vec<Captu
                         tbl.cur_cell_html.push_str(&escape_html(&html));
                     }
                 } else {
-                    out.push_str(&escape_html(&html));
+                    push_html_with_details(
+                        &html,
+                        &mut out,
+                        &mut blockquote_depth,
+                        &mut details_stack,
+                        &mut summary_open,
+                    );
                 }
             }
             Event::FootnoteReference(name) => {
@@ -445,8 +463,25 @@ pub fn compile_to_raw_html(md: &str, opts: &RenderOptions) -> (String, Vec<Captu
         }
     }
 
+    if summary_open {
+        out.push_str("</b>");
+    }
     if spoiler_open {
         out.push_str("</tg-spoiler>");
+    }
+    while let Some(kind) = details_stack.pop() {
+        while out.ends_with('\n') {
+            out.pop();
+        }
+        match kind {
+            DetailsKind::ExpandableQuote => {
+                blockquote_depth = blockquote_depth.saturating_sub(1);
+                out.push_str("</blockquote>");
+            }
+            DetailsKind::Spoiler => {
+                out.push_str("</tg-spoiler>");
+            }
+        }
     }
 
     (out.trim().to_owned(), tables)
@@ -472,6 +507,112 @@ fn is_safe_url(url: &str) -> bool {
         || lower.starts_with("http://")
         || lower.starts_with("tg://")
         || lower.starts_with("mailto:")
+}
+
+fn push_html_with_details(
+    html: &str,
+    out: &mut String,
+    blockquote_depth: &mut usize,
+    details_stack: &mut Vec<DetailsKind>,
+    summary_open: &mut bool,
+) {
+    let mut i = 0usize;
+    let bytes = html.as_bytes();
+    while i < bytes.len() {
+        let Some(rel_lt) = html[i..].find('<') else {
+            push_escaped_details_text(&html[i..], out, details_stack);
+            break;
+        };
+        if rel_lt > 0 {
+            push_escaped_details_text(&html[i..i + rel_lt], out, details_stack);
+        }
+        let tag_start = i + rel_lt;
+        let Some(rel_gt) = html[tag_start..].find('>') else {
+            push_escaped_details_text(&html[tag_start..], out, details_stack);
+            break;
+        };
+        let tag_end = tag_start + rel_gt + 1;
+        let raw_tag = &html[tag_start..tag_end];
+        let tag_name = parse_html_tag_name(raw_tag);
+        match tag_name.as_deref() {
+            Some("details") => {
+                if *blockquote_depth == 0 {
+                    ensure_block_sep(out);
+                    out.push_str("<blockquote expandable>");
+                    *blockquote_depth += 1;
+                    details_stack.push(DetailsKind::ExpandableQuote);
+                } else {
+                    if !out.is_empty() && !out.ends_with('\n') && !out.ends_with('>') {
+                        out.push('\n');
+                    }
+                    out.push_str("<tg-spoiler>");
+                    details_stack.push(DetailsKind::Spoiler);
+                }
+            }
+            Some("/details") => {
+                if *summary_open {
+                    out.push_str("</b>");
+                    *summary_open = false;
+                }
+                if let Some(kind) = details_stack.pop() {
+                    while out.ends_with('\n') {
+                        out.pop();
+                    }
+                    match kind {
+                        DetailsKind::ExpandableQuote => {
+                            *blockquote_depth = blockquote_depth.saturating_sub(1);
+                            out.push_str("</blockquote>\n");
+                        }
+                        DetailsKind::Spoiler => {
+                            out.push_str("</tg-spoiler>");
+                        }
+                    }
+                }
+            }
+            Some("summary") => {
+                if !*summary_open {
+                    out.push_str("<b>");
+                    *summary_open = true;
+                }
+            }
+            Some("/summary") => {
+                if *summary_open {
+                    out.push_str("</b>\n");
+                    *summary_open = false;
+                }
+            }
+            _ => {
+                out.push_str(&escape_html(raw_tag));
+            }
+        }
+        i = tag_end;
+    }
+}
+
+fn push_escaped_details_text(chunk: &str, out: &mut String, details_stack: &[DetailsKind]) {
+    if details_stack.is_empty() {
+        out.push_str(&escape_html(chunk));
+        return;
+    }
+    let trimmed = if out.ends_with('>') || out.ends_with('\n') {
+        chunk.trim_start_matches(['\r', '\n'])
+    } else {
+        chunk
+    };
+    out.push_str(&escape_html(trimmed));
+}
+
+fn parse_html_tag_name(raw_tag: &str) -> Option<String> {
+    let inner = raw_tag.strip_prefix('<')?.strip_suffix('>')?.trim();
+    let token = inner
+        .split(|c: char| c.is_whitespace() || c == '/')
+        .next()?;
+    if inner.starts_with('/') {
+        let name = inner.trim_start_matches('/').split_whitespace().next()?;
+        Some(format!("/{}", name.to_ascii_lowercase()))
+    } else {
+        Some(token.to_ascii_lowercase())
+    }
 }
 
 fn push_text_with_spoilers(text: &str, out: &mut String, spoiler_open: &mut bool) {

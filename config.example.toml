@@ -1,8 +1,8 @@
 [telegram]
 allowed_user_ids = [123456789]
 poll_timeout_secs = 30
-dm_edit_interval_ms = 900
-group_edit_interval_ms = 1500
+dm_edit_interval_ms = 2000
+group_edit_interval_ms = 3000
 media_group_debounce_ms = 850
 text_burst_debounce_ms = 500
 

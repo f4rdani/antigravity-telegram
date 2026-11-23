@@ -682,16 +682,13 @@ pub async fn handle_bridge_command<T: TelegramApi>(
                 &state.redactor,
             )
             .await?;
-            let clipped: String = out.chars().take(3400).collect();
-            send_html(
-                state,
-                chat_id,
-                thread_id,
-                Some(msg.message_id),
-                &format!("<b>{title}</b>\n<pre>{}</pre>", escape_html(clipped.trim())),
-                None,
-            )
-            .await?;
+            let html = if cmd == "usage" {
+                crate::app::commands::format_usage_html(&out)
+            } else {
+                let clipped: String = out.chars().take(3400).collect();
+                format!("<b>{title}</b>\n<pre>{}</pre>", escape_html(clipped.trim()))
+            };
+            send_html(state, chat_id, thread_id, Some(msg.message_id), &html, None).await?;
             Ok(CommandDispatch::Handled)
         }
         "audit" => {

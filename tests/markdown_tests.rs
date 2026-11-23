@@ -170,3 +170,49 @@ fn test_utf16_chunker_with_large_code_blocks_and_surrogates() {
     let stripped = strip_html_tags(&chunks[0]);
     assert!(!stripped.contains("<pre>"));
 }
+
+#[test]
+fn test_chunker_ampersand_before_multibyte_utf8() {
+    let tricky = "& ab│def │ &xyz─qrst │ &1234567890│more │ text ".repeat(40);
+    let html = format!("<b>Header</b>\n<pre>{tricky}</pre>");
+    let chunks = chunk_telegram_html(&html, 256);
+    assert!(chunks.len() > 2);
+    for c in &chunks {
+        assert!(utf16_len(c) <= 256);
+        assert_eq!(c.matches("<pre>").count(), c.matches("</pre>").count());
+    }
+}
+
+#[test]
+fn test_details_summary_top_level_and_nested_in_blockquote() {
+    let md = "<details>\n<summary>Tap to inspect</summary>\n\nHidden **markdown** body.\n\n</details>\n\n> [!TIP]\n> Parent tip\n> <details><summary>Sub-detail</summary>Inner note</details>";
+    let rendered = render_markdown_to_telegram(md, &RenderOptions::default());
+    let joined = rendered.html_chunks.join("\n");
+    assert!(!joined.contains("&lt;details&gt;"));
+    assert!(!joined.contains("&lt;summary&gt;"));
+    assert!(joined.contains("<blockquote expandable><b>Tap to inspect</b>"));
+    assert!(joined.contains("<b>markdown</b>"));
+    assert!(joined.contains("<tg-spoiler><b>Sub-detail</b>"));
+    let tip_pos = joined.find("💡 <b>Tip</b>").unwrap();
+    let tail_after_tip = &joined[tip_pos..];
+    assert!(!tail_after_tip.contains("<blockquote>"));
+}
+
+#[test]
+fn test_tail_chars_word_boundary_and_fence_safety() {
+    let sample = "alpha bravo charlie delta echo foxtrot";
+    let truncated = agy_tg::telegram::streamer::tail_chars(sample, 16);
+    assert!(truncated.starts_with('…'));
+    assert!(truncated == "…foxtrot" || truncated == "…echo foxtrot");
+
+    let md = "Intro paragraph before code.\n```rust\nfn first_line() {}\nfn second_line() {}\nfn third_line() { let x = 1; }\n```\nTrailing prose should stay outside code.";
+    let tailed = agy_tg::telegram::streamer::tail_markdown_fence_safe(md, 70);
+    assert!(tailed.contains("```rust"));
+    let rendered = render_markdown_to_telegram(&tailed, &RenderOptions::default());
+    let joined = rendered.html_chunks.join("\n");
+    let pre_close = joined.find("</pre>").unwrap();
+    let prose = joined
+        .find("Trailing prose should stay outside code.")
+        .unwrap();
+    assert!(prose > pre_close);
+}

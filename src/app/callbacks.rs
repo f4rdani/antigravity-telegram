@@ -121,6 +121,21 @@ pub async fn handle_callback_query<T: TelegramApi>(
                 .tg
                 .answer_callback_query(&cb.id, Some("Turn already finished."), false)
                 .await;
+            if let Some(txt) = msg.text.as_deref()
+                && (txt.contains("Thinking") || txt.contains("Streaming"))
+            {
+                let _ = state
+                    .tg
+                    .edit_message_text(EditMessageTextParams {
+                        chat_id,
+                        message_id: msg.message_id,
+                        text: "⏹ <b>Turn ended.</b>".to_owned(),
+                        parse_mode: Some("HTML".to_owned()),
+                        link_preview_options: Some(LinkPreviewOptions { is_disabled: true }),
+                        reply_markup: None,
+                    })
+                    .await;
+            }
         }
         return Ok(CallbackOutcome::Done);
     }

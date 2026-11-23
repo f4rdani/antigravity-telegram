@@ -22,6 +22,57 @@ use tokio::sync::{Notify, mpsc};
 use tokio::time::{Duration, interval, sleep};
 use tracing::error;
 
+struct WorkerGuard<T: TelegramApi + 'static> {
+    state: Arc<EngineState<T>>,
+    notify: Arc<Notify>,
+    chat_id: i64,
+    thread_key: i64,
+    armed: bool,
+}
+
+impl<T: TelegramApi + 'static> WorkerGuard<T> {
+    fn new(state: Arc<EngineState<T>>, notify: Arc<Notify>, chat_id: i64, thread_key: i64) -> Self {
+        Self {
+            state,
+            notify,
+            chat_id,
+            thread_key,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl<T: TelegramApi + 'static> Drop for WorkerGuard<T> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let state = Arc::clone(&self.state);
+        let notify = Arc::clone(&self.notify);
+        let chat_id = self.chat_id;
+        let thread_key = self.thread_key;
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                state
+                    .active_turns
+                    .lock()
+                    .await
+                    .remove(&(chat_id, thread_key));
+                state
+                    .active_workers
+                    .lock()
+                    .await
+                    .remove(&(chat_id, thread_key));
+                notify.notify_waiters();
+            });
+        }
+    }
+}
+
 pub async fn run_turn_worker<T: TelegramApi + 'static>(
     state: Arc<EngineState<T>>,
     notify: Arc<Notify>,
@@ -31,11 +82,42 @@ pub async fn run_turn_worker<T: TelegramApi + 'static>(
     is_group: bool,
     mut current: QueuedPrompt,
 ) {
+    let mut guard = WorkerGuard::new(Arc::clone(&state), Arc::clone(&notify), chat_id, thread_key);
     loop {
-        if let Err(e) =
-            execute_single_turn(&state, chat_id, thread_id, thread_key, is_group, &current).await
-        {
-            error!(error = %e, chat_id, thread_key, "turn execution error");
+        let reply_to = current.reply_to;
+        let st = Arc::clone(&state);
+        let join = tokio::spawn(async move {
+            execute_single_turn(&st, chat_id, thread_id, thread_key, is_group, &current).await
+        });
+        match join.await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                error!(error = %e, chat_id, thread_key, "turn execution error");
+            }
+            Err(join_err) => {
+                error!(error = %join_err, chat_id, thread_key, "turn task panicked or aborted");
+                let stale = state
+                    .active_turns
+                    .lock()
+                    .await
+                    .remove(&(chat_id, thread_key));
+                if let Some(turn) = stale {
+                    let _ = state.acp.cancel(&turn.session_id).await;
+                    state
+                        .permissions
+                        .cancel_for_session(state.tg.as_ref(), &state.acp, &turn.session_id)
+                        .await;
+                }
+                let _ = send_html(
+                    &state,
+                    chat_id,
+                    thread_id,
+                    reply_to,
+                    "❌ <b>Internal turn error</b> (recovered; chat unlocked).",
+                    None,
+                )
+                .await;
+            }
         }
         let next = {
             let mut workers = state.active_workers.lock().await;
@@ -58,6 +140,7 @@ pub async fn run_turn_worker<T: TelegramApi + 'static>(
         match next {
             Some(item) => current = item,
             None => {
+                guard.disarm();
                 notify.notify_waiters();
                 break;
             }
@@ -142,7 +225,7 @@ async fn execute_single_turn<T: TelegramApi + 'static>(
     tokio::pin!(prompt_fut);
 
     let mut typing_tick = interval(Duration::from_secs(4));
-    let mut flush_tick = interval(Duration::from_millis(450));
+    let mut flush_tick = interval(Duration::from_millis(1000));
     let prompt_result: Result<crate::acp::protocol::PromptResult, AppError>;
 
     loop {
@@ -153,13 +236,19 @@ async fn execute_single_turn<T: TelegramApi + 'static>(
             }
             Some(upd) = ev_rx.recv() => {
                 streamer.apply_update(upd);
-                streamer.flush_if_due(state.tg.as_ref(), chat_id, binding.verbosity, min_edit_interval, turn_id).await;
+                if !state.permissions.has_pending_for_session(&session_id).await {
+                    streamer.flush_if_due(state.tg.as_ref(), chat_id, binding.verbosity, min_edit_interval, turn_id).await;
+                }
             }
             _ = typing_tick.tick() => {
-                let _ = state.tg.send_chat_action(chat_id, thread_id, "typing").await;
+                if !state.permissions.has_pending_for_session(&session_id).await {
+                    let _ = state.tg.send_chat_action(chat_id, thread_id, "typing").await;
+                }
             }
             _ = flush_tick.tick() => {
-                streamer.flush_if_due(state.tg.as_ref(), chat_id, binding.verbosity, min_edit_interval, turn_id).await;
+                if !state.permissions.has_pending_for_session(&session_id).await {
+                    streamer.flush_if_due(state.tg.as_ref(), chat_id, binding.verbosity, min_edit_interval, turn_id).await;
+                }
             }
         }
     }
@@ -178,6 +267,13 @@ async fn execute_single_turn<T: TelegramApi + 'static>(
         .permissions
         .cancel_for_session(state.tg.as_ref(), &state.acp, &session_id)
         .await;
+    let had_prompt = state.permissions.take_had_prompt(&session_id).await;
+    if had_prompt
+        && let Some(old_pid) = streamer.placeholder_msg_id.take()
+        && state.tg.delete_message(chat_id, old_pid).await.is_err()
+    {
+        streamer.placeholder_msg_id = Some(old_pid);
+    }
 
     let (model_lbl, mode_lbl) = {
         let guard = state.sessions.lock().await;

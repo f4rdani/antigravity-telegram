@@ -16,7 +16,7 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use tokio::sync::{Mutex, mpsc};
 use tokio::time::{Duration, sleep};
 
@@ -62,6 +62,7 @@ struct MockTelegramApi {
     actions: Mutex<Vec<RecordedAction>>,
     files: Mutex<HashMap<String, (String, Vec<u8>)>>,
     next_id: AtomicI64,
+    panic_next_thinking: AtomicBool,
 }
 
 impl MockTelegramApi {
@@ -70,6 +71,7 @@ impl MockTelegramApi {
             actions: Mutex::new(Vec::new()),
             files: Mutex::new(HashMap::new()),
             next_id: AtomicI64::new(100),
+            panic_next_thinking: AtomicBool::new(false),
         }
     }
 
@@ -119,6 +121,11 @@ impl TelegramApi for MockTelegramApi {
     }
 
     async fn send_message(&self, params: SendMessageParams) -> Result<Message, AppError> {
+        if params.text.contains("Thinking")
+            && self.panic_next_thinking.swap(false, Ordering::SeqCst)
+        {
+            panic!("simulated placeholder panic");
+        }
         let mid = self.next_id.fetch_add(1, Ordering::SeqCst);
         self.actions.lock().await.push(RecordedAction::SendMessage {
             chat_id: params.chat_id,
@@ -908,12 +915,33 @@ async fn e2e_scenario_4_1to1_cli_controls_and_permissions() {
     env.engine.wait_until_idle(500, 0).await;
 
     let acts = env.tg.snapshot_actions().await;
+    let perm_msg_id = acts
+        .iter()
+        .find_map(|a| match a {
+            RecordedAction::SendMessage {
+                message_id, text, ..
+            } if text.contains("Permission Required") => Some(*message_id),
+            _ => None,
+        })
+        .expect("permission prompt message id");
     assert!(acts.iter().any(|a| matches!(
         a,
-        RecordedAction::EditMessage { text, .. }
-        | RecordedAction::SendMessage { text, .. }
-            if text.contains("Permission result: allow_once")
+        RecordedAction::DeleteMessage { message_id, .. } if *message_id == perm_msg_id
     )));
+    assert!(!acts.iter().any(|a| matches!(
+        a,
+        RecordedAction::EditMessage { text, .. } if text.contains("Permission Decision")
+    )));
+    let answer_msg_id = acts
+        .iter()
+        .find_map(|a| match a {
+            RecordedAction::SendMessage {
+                message_id, text, ..
+            } if text.contains("Permission result: allow_once") => Some(*message_id),
+            _ => None,
+        })
+        .expect("final answer sent fresh below after permission");
+    assert!(answer_msg_id > perm_msg_id);
 
     env.tg.clear_actions().await;
     env.engine
@@ -1598,6 +1626,298 @@ async fn e2e_forward_with_comment_and_multi_forward_coalesce() {
             .count(),
         2
     );
+
+    env.acp.shutdown().await;
+}
+
+#[test]
+fn e2e_regression_usage_html_tsv_and_fallback() {
+    let tsv = "Gemini Models\tWeekly Limit Remaining\t95%\t2026-11-29T13:20:17Z\nGemini Models\tDaily Limit Remaining\t50%\t2026-11-29T00:00:00Z\nClaude Models\tWeekly Limit Remaining\t100%\t2026-12-01T12:00:00Z\n";
+    let html = agy_tg::app::commands::format_usage_html(tsv);
+    assert!(html.contains("<b>Gemini Models</b>"));
+    assert!(html.contains("<b>Claude Models</b>"));
+    assert!(html.contains("███████████████░"));
+    assert!(html.contains("<b>95%</b>"));
+    assert!(html.contains("2026-11-29 13:20 UTC"));
+    assert!(!html.contains('\t'));
+
+    let raw = "Custom format v2: Quota OK <unlimited>";
+    let fallback = agy_tg::app::commands::format_usage_html(raw);
+    assert!(fallback.contains("<pre>Custom format v2: Quota OK &lt;unlimited&gt;</pre>"));
+}
+
+struct RateLimitedPreviewApi {
+    preview_calls: AtomicUsize,
+}
+
+#[allow(clippy::too_many_arguments)]
+#[async_trait]
+impl TelegramApi for RateLimitedPreviewApi {
+    async fn get_me(&self) -> Result<User, AppError> {
+        Ok(User {
+            id: 777,
+            is_bot: true,
+            first_name: "RateMock".to_owned(),
+            last_name: None,
+            username: Some("rate_mock_bot".to_owned()),
+        })
+    }
+    async fn get_updates(
+        &self,
+        _offset: Option<i64>,
+        _timeout_secs: u64,
+    ) -> Result<Vec<Update>, AppError> {
+        Ok(Vec::new())
+    }
+    async fn set_my_commands(&self, _commands: &[BotCommand]) -> Result<(), AppError> {
+        Ok(())
+    }
+    async fn send_message(&self, params: SendMessageParams) -> Result<Message, AppError> {
+        Ok(Message {
+            message_id: 10,
+            chat: Chat {
+                id: params.chat_id,
+                kind: "private".to_owned(),
+                ..Default::default()
+            },
+            text: Some(params.text),
+            ..Default::default()
+        })
+    }
+    async fn edit_message_text(
+        &self,
+        _params: EditMessageTextParams,
+    ) -> Result<Option<Message>, AppError> {
+        Ok(None)
+    }
+    async fn edit_message_preview(
+        &self,
+        _params: EditMessageTextParams,
+    ) -> Result<Option<Message>, AppError> {
+        self.preview_calls.fetch_add(1, Ordering::SeqCst);
+        Err(AppError::TelegramApi {
+            status: 429,
+            description: "Too Many Requests: retry after 60".to_owned(),
+            retry_after: Some(60),
+        })
+    }
+    async fn delete_message(&self, _chat_id: i64, _message_id: i64) -> Result<(), AppError> {
+        Ok(())
+    }
+    async fn send_chat_action(
+        &self,
+        _chat_id: i64,
+        _thread_id: Option<i64>,
+        _action: &str,
+    ) -> Result<(), AppError> {
+        Ok(())
+    }
+    async fn answer_callback_query(
+        &self,
+        _callback_id: &str,
+        _text: Option<&str>,
+        _show_alert: bool,
+    ) -> Result<(), AppError> {
+        Ok(())
+    }
+    async fn send_photo(
+        &self,
+        _chat_id: i64,
+        _thread_id: Option<i64>,
+        _reply_to: Option<i64>,
+        _filename: &str,
+        _bytes: Vec<u8>,
+        _caption: Option<&str>,
+        _markup: Option<&InlineKeyboardMarkup>,
+    ) -> Result<Message, AppError> {
+        unreachable!()
+    }
+    async fn send_document(
+        &self,
+        _chat_id: i64,
+        _thread_id: Option<i64>,
+        _reply_to: Option<i64>,
+        _filename: &str,
+        _bytes: Vec<u8>,
+        _caption: Option<&str>,
+    ) -> Result<Message, AppError> {
+        unreachable!()
+    }
+    async fn get_file(&self, _file_id: &str) -> Result<TelegramFile, AppError> {
+        unreachable!()
+    }
+    async fn download_file(
+        &self,
+        _file_path: &str,
+        _max_bytes: usize,
+    ) -> Result<Vec<u8>, AppError> {
+        unreachable!()
+    }
+    async fn set_message_reaction(
+        &self,
+        _chat_id: i64,
+        _message_id: i64,
+        _emoji: &str,
+    ) -> Result<(), AppError> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn e2e_regression_streamer_429_nonblocking_and_unchanged_hash() {
+    let api = RateLimitedPreviewApi {
+        preview_calls: AtomicUsize::new(0),
+    };
+    let mut streamer = agy_tg::telegram::streamer::TurnStreamer::new();
+    streamer.placeholder_msg_id = Some(10);
+    streamer.apply_update(agy_tg::acp::protocol::SessionUpdate::AgentMessageChunk {
+        text: "chunk1".to_owned(),
+    });
+    sleep(Duration::from_millis(370)).await;
+    let t0 = std::time::Instant::now();
+    streamer
+        .flush_if_due(
+            &api,
+            500,
+            agy_tg::config::Verbosity::Medium,
+            Duration::from_millis(10),
+            1,
+        )
+        .await;
+    assert!(t0.elapsed() < Duration::from_millis(200));
+    assert_eq!(api.preview_calls.load(Ordering::SeqCst), 1);
+
+    sleep(Duration::from_millis(30)).await;
+    streamer
+        .flush_if_due(
+            &api,
+            500,
+            agy_tg::config::Verbosity::Medium,
+            Duration::from_millis(10),
+            1,
+        )
+        .await;
+    assert_eq!(api.preview_calls.load(Ordering::SeqCst), 1);
+
+    let mock = MockTelegramApi::new();
+    let mut steady = agy_tg::telegram::streamer::TurnStreamer::new();
+    steady.placeholder_msg_id = Some(100);
+    steady.apply_update(agy_tg::acp::protocol::SessionUpdate::AgentMessageChunk {
+        text: "idle content".to_owned(),
+    });
+    sleep(Duration::from_millis(370)).await;
+    steady
+        .flush_if_due(
+            &mock,
+            500,
+            agy_tg::config::Verbosity::Medium,
+            Duration::from_millis(20),
+            1,
+        )
+        .await;
+    sleep(Duration::from_millis(40)).await;
+    steady
+        .flush_if_due(
+            &mock,
+            500,
+            agy_tg::config::Verbosity::Medium,
+            Duration::from_millis(20),
+            1,
+        )
+        .await;
+    let edit_cnt = mock
+        .snapshot_actions()
+        .await
+        .iter()
+        .filter(|a| matches!(a, RecordedAction::EditMessage { .. }))
+        .count();
+    assert_eq!(edit_cnt, 1);
+}
+
+#[tokio::test]
+async fn e2e_regression_worker_panic_recovery_and_stale_stop_button() {
+    let env = setup_test_env("panic_recovery", true, true).await;
+    env.tg.panic_next_thinking.store(true, Ordering::SeqCst);
+
+    env.engine
+        .handle_update(Update {
+            update_id: 1,
+            message: Some(user_msg(1, 500, 111, None, "trigger panic")),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    env.engine.wait_until_idle(500, 0).await;
+
+    let acts1 = env.tg.snapshot_actions().await;
+    assert!(acts1.iter().any(|a| matches!(
+        a,
+        RecordedAction::SendMessage { text, .. } if text.contains("Internal turn error")
+    )));
+    assert!(env.engine.state.active_workers.lock().await.is_empty());
+
+    env.tg.clear_actions().await;
+    env.engine
+        .handle_update(Update {
+            update_id: 2,
+            message: Some(user_msg(2, 500, 111, None, "after panic ok")),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    env.engine.wait_until_idle(500, 0).await;
+
+    let acts2 = env.tg.snapshot_actions().await;
+    assert!(!acts2.iter().any(|a| matches!(
+        a,
+        RecordedAction::SendMessage { text, .. } if text.contains("Queued")
+    )));
+    assert!(acts2.iter().any(|a| matches!(
+        a,
+        RecordedAction::EditMessage { text, .. }
+        | RecordedAction::SendMessage { text, .. }
+            if text.contains("after panic ok")
+    )));
+
+    env.tg.clear_actions().await;
+    env.engine
+        .handle_update(Update {
+            update_id: 3,
+            callback_query: Some(CallbackQuery {
+                id: "stale-stop".to_owned(),
+                from: User {
+                    id: 111,
+                    is_bot: false,
+                    first_name: "U".to_owned(),
+                    last_name: None,
+                    username: None,
+                },
+                message: Some(Box::new(Message {
+                    message_id: 42,
+                    chat: Chat {
+                        id: 500,
+                        kind: "private".to_owned(),
+                        ..Default::default()
+                    },
+                    text: Some("⏳ Thinking…".to_owned()),
+                    ..Default::default()
+                })),
+                data: Some("cb:cancel:999".to_owned()),
+            }),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let acts3 = env.tg.snapshot_actions().await;
+    assert!(acts3.iter().any(|a| matches!(
+        a,
+        RecordedAction::EditMessage {
+            message_id: 42,
+            text,
+            markup: None,
+            ..
+        } if text.contains("Turn ended")
+    )));
 
     env.acp.shutdown().await;
 }

@@ -8,7 +8,7 @@ use crate::telegram::types::{
     SendMessageParams,
 };
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::Mutex;
@@ -26,6 +26,7 @@ struct PendingPermission {
 pub struct PermissionBroker {
     next_token: AtomicU64,
     pending: Arc<Mutex<HashMap<String, PendingPermission>>>,
+    prompted_sessions: Arc<Mutex<HashSet<String>>>,
 }
 
 impl PermissionBroker {
@@ -33,7 +34,20 @@ impl PermissionBroker {
         Self {
             next_token: AtomicU64::new(1),
             pending: Arc::new(Mutex::new(HashMap::new())),
+            prompted_sessions: Arc::new(Mutex::new(HashSet::new())),
         }
+    }
+
+    pub async fn has_pending_for_session(&self, session_id: &str) -> bool {
+        self.pending
+            .lock()
+            .await
+            .values()
+            .any(|p| p.session_id == session_id)
+    }
+
+    pub async fn take_had_prompt(&self, session_id: &str) -> bool {
+        self.prompted_sessions.lock().await.remove(session_id)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -122,6 +136,10 @@ impl PermissionBroker {
             return;
         };
 
+        self.prompted_sessions
+            .lock()
+            .await
+            .insert(params.session_id.clone());
         self.pending.lock().await.insert(
             token.clone(),
             PendingPermission {
@@ -141,16 +159,13 @@ impl PermissionBroker {
                 let _ = acp
                     .respond_permission(item.rpc_id, PermissionOutcome::Cancelled)
                     .await;
-                let _ = tg
-                    .edit_message_text(EditMessageTextParams {
-                        chat_id: item.chat_id,
-                        message_id: item.message_id,
-                        text: "⏱ <b>Permission request timed out (cancelled).</b>".to_owned(),
-                        parse_mode: Some("HTML".to_owned()),
-                        link_preview_options: Some(LinkPreviewOptions { is_disabled: true }),
-                        reply_markup: None,
-                    })
-                    .await;
+                cleanup_permission_message(
+                    tg.as_ref(),
+                    item.chat_id,
+                    item.message_id,
+                    "⏱ <b>Permission request timed out (cancelled).</b>".to_owned(),
+                )
+                .await;
             }
         });
     }
@@ -195,19 +210,16 @@ impl PermissionBroker {
             ),
         );
 
-        let _ = tg
-            .edit_message_text(EditMessageTextParams {
-                chat_id: item.chat_id,
-                message_id: item.message_id,
-                text: format!(
-                    "🔐 <b>Permission Decision:</b> {}",
-                    escape_html(&chosen_label)
-                ),
-                parse_mode: Some("HTML".to_owned()),
-                link_preview_options: Some(LinkPreviewOptions { is_disabled: true }),
-                reply_markup: None,
-            })
-            .await;
+        cleanup_permission_message(
+            tg,
+            item.chat_id,
+            item.message_id,
+            format!(
+                "🔐 <b>Permission Decision:</b> {}",
+                escape_html(&chosen_label)
+            ),
+        )
+        .await;
 
         Ok("Decision recorded.")
     }
@@ -231,18 +243,35 @@ impl PermissionBroker {
                 let _ = acp
                     .respond_permission(item.rpc_id, PermissionOutcome::Cancelled)
                     .await;
-                let _ = tg
-                    .edit_message_text(EditMessageTextParams {
-                        chat_id: item.chat_id,
-                        message_id: item.message_id,
-                        text: "⏹ <b>Permission cancelled (turn stopped).</b>".to_owned(),
-                        parse_mode: Some("HTML".to_owned()),
-                        link_preview_options: Some(LinkPreviewOptions { is_disabled: true }),
-                        reply_markup: None,
-                    })
-                    .await;
+                cleanup_permission_message(
+                    tg,
+                    item.chat_id,
+                    item.message_id,
+                    "⏹ <b>Permission cancelled (turn stopped).</b>".to_owned(),
+                )
+                .await;
             }
         }
+    }
+}
+
+async fn cleanup_permission_message(
+    tg: &dyn TelegramApi,
+    chat_id: i64,
+    message_id: i64,
+    fallback_html: String,
+) {
+    if tg.delete_message(chat_id, message_id).await.is_err() {
+        let _ = tg
+            .edit_message_text(EditMessageTextParams {
+                chat_id,
+                message_id,
+                text: fallback_html,
+                parse_mode: Some("HTML".to_owned()),
+                link_preview_options: Some(LinkPreviewOptions { is_disabled: true }),
+                reply_markup: None,
+            })
+            .await;
     }
 }
 

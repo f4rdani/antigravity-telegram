@@ -131,10 +131,15 @@ fn next_token_end(s: &str, start: usize) -> usize {
     {
         return start + end + 1;
     }
-    if rest.starts_with('&')
-        && let Some(end) = rest[..rest.len().min(12)].find(';')
-    {
-        return start + end + 1;
+    if rest.starts_with('&') {
+        for (i, ch) in rest.char_indices().skip(1) {
+            if ch == ';' {
+                return start + i + 1;
+            }
+            if (ch != '#' && !ch.is_ascii_alphanumeric()) || i >= 12 {
+                break;
+            }
+        }
     }
     let ch = rest.chars().next().unwrap();
     start + ch.len_utf8()

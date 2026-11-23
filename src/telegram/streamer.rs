@@ -44,6 +44,7 @@ pub struct TurnStreamer {
     pub placeholder_msg_id: Option<i64>,
     last_edit_at: Option<Instant>,
     last_hash: u64,
+    cooldown_until: Option<Instant>,
 }
 
 impl TurnStreamer {
@@ -58,6 +59,7 @@ impl TurnStreamer {
             placeholder_msg_id: None,
             last_edit_at: None,
             last_hash: 0,
+            cooldown_until: None,
         }
     }
 
@@ -161,6 +163,9 @@ impl TurnStreamer {
             return;
         };
         let now = Instant::now();
+        if self.cooldown_until.is_some_and(|u| now < u) {
+            return;
+        }
         let due = match self.last_edit_at {
             None => now.duration_since(self.started_at) >= Duration::from_millis(350),
             Some(prev) => now.duration_since(prev) >= min_interval,
@@ -174,11 +179,11 @@ impl TurnStreamer {
         if h == self.last_hash {
             return;
         }
-        self.last_edit_at = Some(now);
+        let prev_hash = self.last_hash;
         self.last_hash = h;
 
-        let _ = tg
-            .edit_message_text(EditMessageTextParams {
+        let res = tg
+            .edit_message_preview(EditMessageTextParams {
                 chat_id,
                 message_id: msg_id,
                 text: preview,
@@ -187,11 +192,21 @@ impl TurnStreamer {
                 reply_markup: Some(stop_keyboard(turn_id)),
             })
             .await;
+        self.last_edit_at = Some(Instant::now());
+        if let Err(AppError::TelegramApi {
+            status: 429,
+            retry_after,
+            ..
+        }) = res
+        {
+            self.last_hash = prev_hash;
+            let wait_secs = retry_after.unwrap_or(5).max(1);
+            self.cooldown_until = Some(Instant::now() + Duration::from_secs(wait_secs));
+        }
     }
 
     fn build_live_preview_html(&self, verbosity: Verbosity) -> String {
         let mut parts = Vec::new();
-        let elapsed = self.started_at.elapsed().as_secs_f32();
 
         if verbosity != Verbosity::Low && !self.thought_text.trim().is_empty() {
             let tail = tail_chars(self.thought_text.trim(), 500);
@@ -227,7 +242,7 @@ impl TurnStreamer {
         }
 
         if !self.answer_text.trim().is_empty() {
-            let tail_md = tail_chars(self.answer_text.trim(), 2400);
+            let tail_md = tail_markdown_fence_safe(self.answer_text.trim(), 2400);
             let rendered = render_markdown_to_telegram(
                 &tail_md,
                 &RenderOptions {
@@ -243,7 +258,7 @@ impl TurnStreamer {
             parts.push("⏳ <b>Thinking…</b>".to_owned());
         }
 
-        parts.push(format!("<i>⏳ Streaming… ({elapsed:.1}s)</i>"));
+        parts.push("<i>⏳ Streaming…</i>".to_owned());
         let joined = parts.join("\n\n");
         let safe = chunk_telegram_html(&joined, 3850);
         safe.into_iter()
@@ -512,14 +527,139 @@ fn compact_json_value(v: &Value, max_chars: usize) -> String {
     tail_chars(trimmed, max_chars)
 }
 
-fn tail_chars(s: &str, max_chars: usize) -> String {
+pub fn tail_chars(s: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
     let count = s.chars().count();
     if count <= max_chars {
         return s.to_owned();
     }
     let skip = count - max_chars;
-    let tail: String = s.chars().skip(skip).collect();
-    format!("…{tail}")
+    let cut_byte = s
+        .char_indices()
+        .nth(skip)
+        .map(|(idx, _)| idx)
+        .unwrap_or(s.len());
+    let boundary = advance_to_word_boundary(s, cut_byte);
+    let tail = s[boundary..].trim_start();
+    if tail.is_empty() {
+        format!("…{}", s[cut_byte..].trim_start())
+    } else {
+        format!("…{tail}")
+    }
+}
+
+pub fn tail_markdown_fence_safe(s: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let count = s.chars().count();
+    if count <= max_chars {
+        return s.to_owned();
+    }
+    let skip = count - max_chars;
+    let cut_byte = s
+        .char_indices()
+        .nth(skip)
+        .map(|(idx, _)| idx)
+        .unwrap_or(s.len());
+    let mut boundary = advance_to_word_boundary(s, cut_byte);
+
+    let mut active_fence: Option<(char, usize, String)> = None;
+    let mut boundary_fence: Option<(char, usize, String)> = None;
+    let mut offset = 0usize;
+    for line in s.split_inclusive('\n') {
+        let line_end = offset + line.len();
+        let trimmed = line.trim_end_matches(['\r', '\n']).trim_start();
+        if boundary >= offset && boundary < line_end {
+            if active_fence.is_none() && parse_fence_open(trimmed).is_some() {
+                boundary = offset;
+            }
+            boundary_fence = active_fence.clone();
+            break;
+        }
+        match &active_fence {
+            None => {
+                if let Some((ch, len, header)) = parse_fence_open(trimmed) {
+                    active_fence = Some((ch, len, header));
+                }
+            }
+            Some((f_ch, f_len, _)) => {
+                if is_fence_close(trimmed, *f_ch, *f_len) {
+                    active_fence = None;
+                }
+            }
+        }
+        offset = line_end;
+    }
+
+    if let Some((f_ch, f_len, header)) = boundary_fence {
+        let rest = &s[boundary..];
+        let first_line_end = rest.find('\n').map(|i| i + 1).unwrap_or(rest.len());
+        let first_trimmed = rest[..first_line_end]
+            .trim_end_matches(['\r', '\n'])
+            .trim_start();
+        if is_fence_close(first_trimmed, f_ch, f_len) {
+            let after = rest[first_line_end..].trim_start_matches(['\r', '\n']);
+            return format!("…\n{after}");
+        }
+        let body = rest.trim_start_matches(['\r', '\n']);
+        format!("…\n{header}\n{body}")
+    } else {
+        let tail = s[boundary..].trim_start();
+        if tail.is_empty() {
+            format!("…{}", s[cut_byte..].trim_start())
+        } else {
+            format!("…{tail}")
+        }
+    }
+}
+
+fn advance_to_word_boundary(s: &str, cut_byte: usize) -> usize {
+    if cut_byte == 0 || cut_byte >= s.len() {
+        return cut_byte.min(s.len());
+    }
+    if s[..cut_byte]
+        .chars()
+        .next_back()
+        .is_some_and(char::is_whitespace)
+    {
+        return cut_byte;
+    }
+    for (chars_seen, (rel, ch)) in s[cut_byte..].char_indices().enumerate() {
+        if ch.is_whitespace() {
+            return cut_byte + rel;
+        }
+        if chars_seen >= 40 || rel >= 80 {
+            break;
+        }
+    }
+    cut_byte
+}
+
+fn parse_fence_open(trimmed: &str) -> Option<(char, usize, String)> {
+    let first = trimmed.chars().next()?;
+    if first != '`' && first != '~' {
+        return None;
+    }
+    let len = trimmed.chars().take_while(|&c| c == first).count();
+    if len < 3 {
+        return None;
+    }
+    let info = &trimmed[len * first.len_utf8()..];
+    if first == '`' && info.contains('`') {
+        return None;
+    }
+    Some((first, len, trimmed.to_owned()))
+}
+
+fn is_fence_close(trimmed: &str, f_ch: char, f_len: usize) -> bool {
+    let len = trimmed.chars().take_while(|&c| c == f_ch).count();
+    if len < f_len {
+        return false;
+    }
+    trimmed[len * f_ch.len_utf8()..].trim().is_empty()
 }
 
 fn hash_str(s: &str) -> u64 {
