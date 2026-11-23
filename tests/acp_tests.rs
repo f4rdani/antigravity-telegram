@@ -1,6 +1,6 @@
 use agy_tg::acp::auth::{
     detect_verification_needed, extract_urls_from_text, extract_verification_links_from_log,
-    parse_verification_links_from_log_text,
+    extract_verification_links_with_fallback, parse_verification_links_from_log_text,
 };
 use agy_tg::acp::client::{AcpClient, AcpEvent};
 use agy_tg::acp::protocol::{
@@ -104,6 +104,30 @@ E1123 02:37:01.882136 232 errorreport.go:282] generating and executing: PERMISSI
         "https://accounts.google.com/v3/signin/continue?plt=ABC&x=1"
     );
     assert_eq!(parse_verification_links_from_log_text(new_part).len(), 2);
+
+    let cached_only = format!(
+        "{old_part}\n\"validation_url\": \"https://accounts.google.com/v3/signin/continue?plt=FIRST_LINK\"\n\"validation_url\": \"https://accounts.google.com/v3/signin/continue?plt=LATEST_CACHED\"\n\"validation_learn_more_url\": \"https://support.google.com/accounts?p=al_alert\"\n"
+    );
+    let prompt_tail = "E1123 03:38:04.135 errorreport.go:282] generating: PERMISSION_DENIED (code 403): Verify your account to continue.\n";
+    fs::write(&log_path, &cached_only).unwrap();
+    let proc_offset = old_part.len() as u64;
+    let turn_offset = cached_only.len() as u64;
+    fs::write(&log_path, format!("{cached_only}{prompt_tail}")).unwrap();
+
+    assert!(extract_verification_links_from_log(&log_path, turn_offset).is_empty());
+    let fallback_links =
+        extract_verification_links_with_fallback(&log_path, turn_offset, proc_offset);
+    assert!(fallback_links[0].url.contains("LATEST_CACHED"));
+    assert!(
+        !fallback_links
+            .iter()
+            .any(|l| l.url.contains("STALE_OLD_LINK"))
+    );
+    assert!(
+        fallback_links
+            .iter()
+            .any(|l| l.url == "https://support.google.com/accounts?p=al_alert")
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }

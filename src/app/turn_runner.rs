@@ -1,5 +1,5 @@
 use crate::acp::auth::{
-    detect_verification_needed, extract_urls_from_text, extract_verification_links_from_log,
+    detect_verification_needed, extract_urls_from_text, extract_verification_links_with_fallback,
 };
 use crate::acp::protocol::SessionUpdate;
 use crate::app::auth_flow::{
@@ -194,7 +194,9 @@ async fn execute_single_turn<T: TelegramApi + 'static>(
     let combined_diag = format!("{}\n{err_text}", streamer.answer_text);
 
     if detect_verification_needed(&combined_diag) {
-        let mut links = extract_verification_links_from_log(&log_path, log_offset);
+        let proc_offset = state.acp.acp_process_log_start_offset();
+        let mut links =
+            extract_verification_links_with_fallback(&log_path, log_offset, proc_offset);
         for extra in extract_urls_from_text(&combined_diag) {
             if !links.iter().any(|l| l.url == extra.url) {
                 links.push(extra);

@@ -181,10 +181,23 @@ pub fn extract_verification_links_from_log(
     parse_verification_links_from_log_text(&text)
 }
 
+pub fn extract_verification_links_with_fallback(
+    log_path: &Path,
+    turn_offset: u64,
+    process_start_offset: u64,
+) -> Vec<VerificationLink> {
+    let primary = extract_verification_links_from_log(log_path, turn_offset);
+    if !primary.is_empty() || process_start_offset >= turn_offset {
+        return primary;
+    }
+    extract_verification_links_from_log(log_path, process_start_offset)
+}
+
 pub fn parse_verification_links_from_log_text(text: &str) -> Vec<VerificationLink> {
     let mut links = Vec::new();
 
     for key in ["\"validation_url\"", "\"validation_learn_more_url\""] {
+        let mut key_matches = Vec::new();
         let mut cursor = 0;
         while let Some(rel) = text[cursor..].find(key) {
             let idx = cursor + rel + key.len();
@@ -196,19 +209,20 @@ pub fn parse_verification_links_from_log_text(text: &str) -> Vec<VerificationLin
                     } else {
                         "Verify Your Account".to_owned()
                     };
-                    push_unique_link(
-                        &mut links,
-                        VerificationLink {
-                            label,
-                            url: unescaped,
-                        },
-                    );
+                    key_matches.push(VerificationLink {
+                        label,
+                        url: unescaped,
+                    });
                 }
             }
             cursor = idx;
         }
+        for item in key_matches.into_iter().rev() {
+            push_unique_link(&mut links, item);
+        }
     }
 
+    let mut link_blocks = Vec::new();
     let mut cursor = 0;
     while let Some(rel) = text[cursor..].find("\"links\"") {
         let idx = cursor + rel + 7;
@@ -217,6 +231,7 @@ pub fn parse_verification_links_from_log_text(text: &str) -> Vec<VerificationLin
         {
             let json_arr = &text[idx + arr_start..idx + arr_start + arr_end + 1];
             if let Ok(items) = serde_json::from_str::<Vec<Value>>(json_arr) {
+                let mut block = Vec::new();
                 for item in items {
                     if let Some(url) = item.get("url").and_then(Value::as_str) {
                         let clean = unescape_json_url(url);
@@ -227,13 +242,21 @@ pub fn parse_verification_links_from_log_text(text: &str) -> Vec<VerificationLin
                                 .filter(|s| !s.trim().is_empty())
                                 .unwrap_or("Open Link")
                                 .to_owned();
-                            push_unique_link(&mut links, VerificationLink { label, url: clean });
+                            block.push(VerificationLink { label, url: clean });
                         }
                     }
+                }
+                if !block.is_empty() {
+                    link_blocks.push(block);
                 }
             }
         }
         cursor = idx;
+    }
+    for block in link_blocks.into_iter().rev() {
+        for item in block {
+            push_unique_link(&mut links, item);
+        }
     }
 
     if links.is_empty() {

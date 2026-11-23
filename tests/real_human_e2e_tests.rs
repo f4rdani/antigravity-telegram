@@ -1379,3 +1379,51 @@ async fn e2e_scenario_6_all_telegram_features() {
 
     env.acp.shutdown().await;
 }
+
+#[tokio::test]
+async fn e2e_command_errors_reply_and_shell_header_redacts() {
+    let env = setup_test_env("cmd_err_redact", true, true).await;
+
+    env.engine
+        .handle_update(Update {
+            update_id: 1,
+            message: Some(user_msg(1, 500, 111, None, "/file /nonexistent/denied.txt")),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    env.engine
+        .handle_update(Update {
+            update_id: 2,
+            message: Some(user_msg(
+                2,
+                500,
+                111,
+                None,
+                "!echo ibk_test1234567890abcdef1234567890",
+            )),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let acts = env.tg.snapshot_actions().await;
+    assert!(acts.iter().any(|a| matches!(
+        a,
+        RecordedAction::SendMessage { text, .. } if text.contains("Command failed")
+    )));
+
+    let shell_msg = acts
+        .iter()
+        .find_map(|a| match a {
+            RecordedAction::SendMessage { text, .. } if text.contains("Exit code:") => Some(text),
+            _ => None,
+        })
+        .expect("shell reply missing");
+    assert!(shell_msg.contains("$ echo [REDACTED_IBK]"));
+    assert!(shell_msg.contains("[REDACTED_IBK]"));
+    assert!(!shell_msg.contains("ibk_test1234567890"));
+
+    env.acp.shutdown().await;
+}

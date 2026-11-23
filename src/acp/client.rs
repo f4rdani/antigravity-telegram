@@ -49,6 +49,7 @@ pub struct AcpClient {
     conn: Mutex<Option<ActiveConnection>>,
     stderr_tail: Arc<Mutex<VecDeque<String>>>,
     init_info: RwLock<Option<InitializeResult>>,
+    log_start_offset: AtomicU64,
 }
 
 impl AcpClient {
@@ -65,6 +66,7 @@ impl AcpClient {
             conn: Mutex::new(None),
             stderr_tail: Arc::new(Mutex::new(VecDeque::with_capacity(64))),
             init_info: RwLock::new(None),
+            log_start_offset: AtomicU64::new(0),
         }
     }
 
@@ -335,6 +337,10 @@ impl AcpClient {
         file_len_or_zero(&path)
     }
 
+    pub fn acp_process_log_start_offset(&self) -> u64 {
+        self.log_start_offset.load(Ordering::Relaxed)
+    }
+
     pub async fn recent_stderr(&self) -> Vec<String> {
         self.stderr_tail.lock().await.iter().cloned().collect()
     }
@@ -347,6 +353,8 @@ impl AcpClient {
         {
             std::fs::create_dir_all(parent)?;
         }
+        self.log_start_offset
+            .store(file_len_or_zero(&cfg.acp_log_file), Ordering::Relaxed);
 
         let mut cmd = Command::new(&cfg.binary);
         cmd.arg("acp");

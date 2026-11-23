@@ -625,9 +625,10 @@ pub async fn handle_bridge_command<T: TelegramApi>(
                 .await?;
                 return Ok(CommandDispatch::Handled);
             }
+            let safe_cmd = state.redactor.redact(args);
             let _ = state
                 .storage
-                .record_audit(user_id, chat_id, "direct_shell", args);
+                .record_audit(user_id, chat_id, "direct_shell", &safe_cmd);
             let (code, output) = run_host_command(
                 Path::new(&binding.cwd),
                 "bash",
@@ -640,12 +641,12 @@ pub async fn handle_bridge_command<T: TelegramApi>(
             let body = if clipped.trim().is_empty() {
                 format!(
                     "<code>$ {}</code>\n<i>Exit code: {code} (no output)</i>",
-                    escape_html(args)
+                    escape_html(&safe_cmd)
                 )
             } else {
                 format!(
                     "<code>$ {}</code>\n<pre>{}</pre>\n<i>Exit code: {code}</i>",
-                    escape_html(args),
+                    escape_html(&safe_cmd),
                     escape_html(&clipped)
                 )
             };

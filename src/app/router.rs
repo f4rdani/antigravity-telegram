@@ -216,13 +216,17 @@ impl<T: TelegramApi + 'static> BotEngine<T> {
             if let Some(shell_cmd) = text_trim.strip_prefix('!')
                 && !shell_cmd.trim().is_empty()
             {
-                let _ = handle_bridge_command(&self.state, &msg, "shell", shell_cmd.trim()).await?;
+                if let Err(e) =
+                    handle_bridge_command(&self.state, &msg, "shell", shell_cmd.trim()).await
+                {
+                    self.report_command_error(&msg, &e).await;
+                }
                 return Ok(());
             }
             if let Some((cmd, args)) = parse_slash_command(&text_trim) {
-                match handle_bridge_command(&self.state, &msg, &cmd, &args).await? {
-                    CommandDispatch::Handled => return Ok(()),
-                    CommandDispatch::ForwardToAgy(normalized) => {
+                match handle_bridge_command(&self.state, &msg, &cmd, &args).await {
+                    Ok(CommandDispatch::Handled) => return Ok(()),
+                    Ok(CommandDispatch::ForwardToAgy(normalized)) => {
                         let blocks = vec![ContentBlock::Text {
                             text: normalized.clone(),
                         }];
@@ -236,6 +240,10 @@ impl<T: TelegramApi + 'static> BotEngine<T> {
                             normalized,
                         )
                         .await;
+                        return Ok(());
+                    }
+                    Err(e) => {
+                        self.report_command_error(&msg, &e).await;
                         return Ok(());
                     }
                 }
@@ -644,6 +652,24 @@ impl<T: TelegramApi + 'static> BotEngine<T> {
             }
             self.turn_done_notify.notified().await;
         }
+    }
+
+    async fn report_command_error(&self, msg: &Message, err: &AppError) {
+        let safe = self.state.redactor.redact(&err.to_string());
+        warn!(error = %safe, "bridge command failed");
+        let body = format!(
+            "<b>⚠️ Command failed</b>\n<code>{}</code>",
+            crate::markdown::escape_html(&safe)
+        );
+        let _ = send_html(
+            &self.state,
+            msg.chat.id,
+            msg.message_thread_id,
+            Some(msg.message_id),
+            &body,
+            None,
+        )
+        .await;
     }
 }
 
