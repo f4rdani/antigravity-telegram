@@ -147,8 +147,8 @@ impl Default for TelegramConfig {
             poll_timeout_secs: 30,
             dm_edit_interval_ms: 900,
             group_edit_interval_ms: 1500,
-            media_group_debounce_ms: 650,
-            text_burst_debounce_ms: 350,
+            media_group_debounce_ms: 850,
+            text_burst_debounce_ms: 500,
             api_base_url: "https://api.telegram.org".to_owned(),
             bot_token: None,
         }

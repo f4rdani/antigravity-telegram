@@ -4,7 +4,7 @@ use crate::app::auth_flow::{handle_auth_code_input, load_binding, send_html};
 use crate::app::callbacks::{CallbackOutcome, handle_callback_query, make_queued_item};
 use crate::app::cmd_exec::{CommandDispatch, handle_bridge_command};
 use crate::app::commands::{build_bot_commands, parse_slash_command};
-use crate::app::state::{EngineState, PendingMediaGroup, PendingTextBurst};
+use crate::app::state::{EngineState, PendingIngressBatch};
 use crate::app::turn_runner::{apply_meta_update, run_turn_worker};
 use crate::config::AppConfig;
 use crate::error::AppError;
@@ -212,7 +212,7 @@ impl<T: TelegramApi + 'static> BotEngine<T> {
             return handle_auth_code_input(&self.state, &msg, &text_trim).await;
         }
 
-        if !msg.has_media() {
+        if !msg.has_media() && !msg.is_forwarded() {
             if let Some(shell_cmd) = text_trim.strip_prefix('!')
                 && !shell_cmd.trim().is_empty()
             {
@@ -250,86 +250,55 @@ impl<T: TelegramApi + 'static> BotEngine<T> {
             }
         }
 
-        if let Some(mgid) = msg.media_group_id.clone() {
-            let seq = {
-                let mut guard = self.state.pending_media_groups.lock().await;
-                let entry = guard
-                    .entry(mgid.clone())
-                    .or_insert_with(|| PendingMediaGroup {
-                        messages: Vec::new(),
-                        seq: 0,
-                    });
-                entry.seq += 1;
-                entry.messages.push(msg);
-                entry.seq
-            };
-            let engine = Arc::clone(self);
-            let wait_ms = self.state.config.telegram.media_group_debounce_ms;
-            tokio::spawn(async move {
-                sleep(Duration::from_millis(wait_ms)).await;
-                let batch = {
-                    let mut guard = engine.state.pending_media_groups.lock().await;
-                    if guard.get(&mgid).map(|g| g.seq) == Some(seq) {
-                        guard.remove(&mgid).map(|g| g.messages)
-                    } else {
-                        None
-                    }
-                };
-                if let Some(msgs) = batch
-                    && let Err(e) = engine.process_message_batch(msgs).await
-                {
-                    error!(error = %e, "media group batch failed");
-                }
-            });
-            return Ok(());
-        }
-
-        let burst_key = (chat_id, thread_key, user_id);
-        let has_burst = self
-            .state
-            .pending_text_bursts
-            .lock()
-            .await
-            .contains_key(&burst_key);
-        if !msg.has_media() && (text_trim.len() >= 1500 || has_burst) {
-            let seq = {
-                let mut guard = self.state.pending_text_bursts.lock().await;
-                let entry = guard.entry(burst_key).or_insert_with(|| PendingTextBurst {
+        let batch_key = (chat_id, thread_key, user_id);
+        let (seq, is_rich) = {
+            let mut guard = self.state.pending_batches.lock().await;
+            let entry = guard
+                .entry(batch_key)
+                .or_insert_with(|| PendingIngressBatch {
                     messages: Vec::new(),
                     seq: 0,
                 });
-                entry.seq += 1;
-                entry.messages.push(msg);
-                entry.seq
-            };
-            let engine = Arc::clone(self);
-            let wait_ms = self.state.config.telegram.text_burst_debounce_ms;
-            tokio::spawn(async move {
-                sleep(Duration::from_millis(wait_ms)).await;
-                let batch = {
-                    let mut guard = engine.state.pending_text_bursts.lock().await;
-                    if guard.get(&burst_key).map(|b| b.seq) == Some(seq) {
-                        guard.remove(&burst_key).map(|b| b.messages)
-                    } else {
-                        None
-                    }
-                };
-                if let Some(msgs) = batch
-                    && let Err(e) = engine.process_message_batch(msgs).await
-                {
-                    error!(error = %e, "text burst batch failed");
+            entry.seq += 1;
+            entry.messages.push(msg);
+            let rich = entry.messages.iter().any(Message::is_rich_batch_item);
+            (entry.seq, rich)
+        };
+        let wait_ms = if is_rich {
+            self.state
+                .config
+                .telegram
+                .media_group_debounce_ms
+                .max(self.state.config.telegram.text_burst_debounce_ms)
+        } else {
+            self.state.config.telegram.text_burst_debounce_ms
+        };
+        let engine = Arc::clone(self);
+        tokio::spawn(async move {
+            sleep(Duration::from_millis(wait_ms)).await;
+            let batch = {
+                let mut guard = engine.state.pending_batches.lock().await;
+                if guard.get(&batch_key).map(|b| b.seq) == Some(seq) {
+                    guard.remove(&batch_key).map(|b| b.messages)
+                } else {
+                    None
                 }
-            });
-            return Ok(());
-        }
-
-        self.process_message_batch(vec![msg]).await
+            };
+            if let Some(msgs) = batch {
+                if let Err(e) = engine.process_message_batch(msgs).await {
+                    error!(error = %e, "ingress batch failed");
+                }
+                engine.turn_done_notify.notify_waiters();
+            }
+        });
+        Ok(())
     }
 
     pub async fn process_message_batch(
         self: &Arc<Self>,
-        messages: Vec<Message>,
+        mut messages: Vec<Message>,
     ) -> Result<(), AppError> {
+        messages.sort_by_key(|m| m.message_id);
         let Some(first) = messages.first() else {
             return Ok(());
         };
@@ -401,7 +370,32 @@ impl<T: TelegramApi + 'static> BotEngine<T> {
             return Ok(());
         }
 
-        let updated_in_queue = {
+        let updated_in_pending = {
+            let mut bmap = self.state.pending_batches.lock().await;
+            let mut found = false;
+            for ((cid, tk, _), batch) in bmap.iter_mut() {
+                if *cid == chat_id
+                    && *tk == thread_key
+                    && let Some(item) = batch
+                        .messages
+                        .iter_mut()
+                        .find(|m| m.message_id == msg.message_id)
+                {
+                    if item.caption.is_some() && item.text.is_none() {
+                        item.caption = Some(new_text.clone());
+                    } else {
+                        item.text = Some(new_text.clone());
+                    }
+                    found = true;
+                    break;
+                }
+            }
+            found
+        };
+
+        let updated_in_queue = if updated_in_pending {
+            true
+        } else {
             let mut qmap = self.state.queued_prompts.lock().await;
             if let Some(q) = qmap.get_mut(&(chat_id, thread_key))
                 && let Some(item) = q.iter_mut().find(|i| i.message_id == msg.message_id)
@@ -647,7 +641,14 @@ impl<T: TelegramApi + 'static> BotEngine<T> {
                 .get(&(chat_id, thread_key))
                 .map(|q| !q.is_empty())
                 .unwrap_or(false);
-            if !active && !queued {
+            let pending = self
+                .state
+                .pending_batches
+                .lock()
+                .await
+                .keys()
+                .any(|(cid, tk, _)| *cid == chat_id && *tk == thread_key);
+            if !active && !queued && !pending {
                 break;
             }
             self.turn_done_notify.notified().await;

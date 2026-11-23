@@ -94,18 +94,13 @@ pub struct AwaitingAuth {
     pub started_at: Instant,
 }
 
-pub struct PendingMediaGroup {
-    pub messages: Vec<Message>,
-    pub seq: u64,
-}
-
-pub struct PendingTextBurst {
+pub struct PendingIngressBatch {
     pub messages: Vec<Message>,
     pub seq: u64,
 }
 
 pub type QueuedPromptMap = Arc<Mutex<HashMap<(i64, i64), VecDeque<QueuedPrompt>>>>;
-pub type TextBurstMap = Arc<Mutex<HashMap<(i64, i64, i64), PendingTextBurst>>>;
+pub type IngressBatchMap = Arc<Mutex<HashMap<(i64, i64, i64), PendingIngressBatch>>>;
 
 pub struct EngineState<T> {
     pub config: AppConfig,
@@ -122,8 +117,7 @@ pub struct EngineState<T> {
     pub active_workers: Arc<Mutex<HashSet<(i64, i64)>>>,
     pub queued_prompts: QueuedPromptMap,
     pub awaiting_auth: Arc<Mutex<HashMap<(i64, i64), AwaitingAuth>>>,
-    pub pending_media_groups: Arc<Mutex<HashMap<String, PendingMediaGroup>>>,
-    pub pending_text_bursts: TextBurstMap,
+    pub pending_batches: IngressBatchMap,
     pub next_turn_id: AtomicU64,
     pub synced_commands: Arc<Mutex<Vec<String>>>,
     pub known_agy_commands: Arc<Mutex<Vec<SlashCommandInfo>>>,
@@ -153,8 +147,7 @@ impl<T> EngineState<T> {
             active_workers: Arc::new(Mutex::new(HashSet::new())),
             queued_prompts: Arc::new(Mutex::new(HashMap::new())),
             awaiting_auth: Arc::new(Mutex::new(HashMap::new())),
-            pending_media_groups: Arc::new(Mutex::new(HashMap::new())),
-            pending_text_bursts: Arc::new(Mutex::new(HashMap::new())),
+            pending_batches: Arc::new(Mutex::new(HashMap::new())),
             next_turn_id: AtomicU64::new(1),
             synced_commands: Arc::new(Mutex::new(Vec::new())),
             known_agy_commands: Arc::new(Mutex::new(Vec::new())),

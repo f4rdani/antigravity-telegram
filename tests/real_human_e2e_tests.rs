@@ -1427,3 +1427,177 @@ async fn e2e_command_errors_reply_and_shell_header_redacts() {
 
     env.acp.shutdown().await;
 }
+
+#[tokio::test]
+async fn e2e_forward_with_comment_and_multi_forward_coalesce() {
+    let env = setup_test_env("fwd_coalesce", true, true).await;
+    let tiny_png = vec![
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0,
+        0, 0, 1, 8, 2, 0, 0, 0, 144, 119, 83, 222,
+    ];
+    env.tg
+        .add_file("vthumb_fwd", "videos/thumb_fwd.png", tiny_png.clone())
+        .await;
+    env.tg
+        .add_file("vid_fwd", "videos/clip_fwd.mp4", b"ftypmp42".to_vec())
+        .await;
+    env.tg
+        .add_file("ph_fwd1", "photos/pf1.png", tiny_png.clone())
+        .await;
+    env.tg.add_file("ph_fwd2", "photos/pf2.png", tiny_png).await;
+
+    let comment_first = user_msg(
+        90,
+        500,
+        111,
+        None,
+        "help to find out character name on this video",
+    );
+    let mut forwarded_vid = user_msg(91, 500, 111, None, "");
+    forwarded_vid.caption = Some("Time for a little spooky fun with Hu Tao!".to_owned());
+    forwarded_vid.forward_origin = Some(MessageOrigin::User {
+        sender_user: User {
+            id: 8973000572,
+            username: Some("Scraptbilibilibot".to_owned()),
+            first_name: "Miniscrapt".to_owned(),
+            ..Default::default()
+        },
+        date: 1700000100,
+    });
+    forwarded_vid.video = Some(Video {
+        file_id: "vid_fwd".to_owned(),
+        width: 720,
+        height: 1276,
+        duration: 14,
+        file_name: Some("BV1LJyWzXETV.mp4".to_owned()),
+        thumbnail: Some(PhotoSize {
+            file_id: "vthumb_fwd".to_owned(),
+            width: 320,
+            height: 568,
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+
+    env.engine
+        .handle_update(Update {
+            update_id: 1,
+            message: Some(comment_first),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    env.engine
+        .handle_update(Update {
+            update_id: 2,
+            message: Some(forwarded_vid),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    env.engine.wait_until_idle(500, 0).await;
+
+    let prompts = read_prompts(&env.prompts_log);
+    assert_eq!(prompts.len(), 1);
+    let txt = prompts[0]["blocks"][0]["text"].as_str().unwrap();
+    assert!(txt.contains("help to find out character name on this video"));
+    assert!(txt.contains("Forwarded from user: @Scraptbilibilibot"));
+    assert!(txt.contains("Time for a little spooky fun with Hu Tao!"));
+    assert!(txt.contains("91_BV1LJyWzXETV.mp4"));
+    assert!(
+        prompts[0]["blocks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|b| b["type"] == "image")
+    );
+
+    let mut fwd_slash = user_msg(92, 500, 111, None, "/status check forwarded command text");
+    fwd_slash.forward_origin = Some(MessageOrigin::Channel {
+        chat: Chat {
+            id: -100555,
+            title: Some("Dev Notes".to_owned()),
+            ..Default::default()
+        },
+        message_id: 42,
+        author_signature: None,
+        date: 1700000200,
+    });
+    let mut fwd_album_1 = user_msg(93, 500, 111, None, "");
+    fwd_album_1.media_group_id = Some("fwd_alb_1".to_owned());
+    fwd_album_1.forward_origin = Some(MessageOrigin::HiddenUser {
+        sender_user_name: "Alice".to_owned(),
+        date: 1700000201,
+    });
+    fwd_album_1.photo = Some(vec![PhotoSize {
+        file_id: "ph_fwd1".to_owned(),
+        width: 100,
+        height: 100,
+        ..Default::default()
+    }]);
+    let mut fwd_album_2 = user_msg(94, 500, 111, None, "");
+    fwd_album_2.media_group_id = Some("fwd_alb_1".to_owned());
+    fwd_album_2.photo = Some(vec![PhotoSize {
+        file_id: "ph_fwd2".to_owned(),
+        width: 100,
+        height: 100,
+        ..Default::default()
+    }]);
+    let mut comment_after = user_msg(95, 500, 111, None, "compare all forwarded items");
+    comment_after.external_reply = Some(ExternalReplyInfo {
+        origin: Some(MessageOrigin::Channel {
+            chat: Chat {
+                id: -100777,
+                title: Some("Release Notes".to_owned()),
+                ..Default::default()
+            },
+            message_id: 19,
+            author_signature: None,
+            date: 1700000202,
+        }),
+        ..Default::default()
+    });
+    comment_after.quote = Some(TextQuote {
+        text: "v2.0 shipped".to_owned(),
+        ..Default::default()
+    });
+
+    for (u_id, m) in [
+        (3_i64, fwd_album_1),
+        (4, fwd_slash),
+        (5, comment_after),
+        (6, fwd_album_2),
+    ] {
+        env.engine
+            .handle_update(Update {
+                update_id: u_id,
+                message: Some(m),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+    }
+    env.engine.wait_until_idle(500, 0).await;
+
+    let prompts2 = read_prompts(&env.prompts_log);
+    assert_eq!(prompts2.len(), 2);
+    let txt2 = prompts2[1]["blocks"][0]["text"].as_str().unwrap();
+    let idx_slash = txt2.find("/status check forwarded command text").unwrap();
+    let idx_after = txt2.find("compare all forwarded items").unwrap();
+    assert!(idx_slash < idx_after);
+    assert!(txt2.contains("Forwarded from channel 'Dev Notes' #42"));
+    assert!(txt2.contains("Forwarded from Alice"));
+    assert!(txt2.contains("External reply (channel 'Release Notes' #19)"));
+    assert!(txt2.contains("Quoted snippet: \"v2.0 shipped\""));
+    assert_eq!(
+        prompts2[1]["blocks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|b| b["type"] == "image")
+            .count(),
+        2
+    );
+
+    env.acp.shutdown().await;
+}

@@ -219,6 +219,16 @@ pub struct TextQuote {
     pub is_manual: Option<bool>,
 }
 
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct ExternalReplyInfo {
+    #[serde(default)]
+    pub origin: Option<MessageOrigin>,
+    #[serde(default)]
+    pub chat: Option<Chat>,
+    #[serde(default)]
+    pub message_id: Option<i64>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub enum MessageOrigin {
     User {
@@ -333,6 +343,8 @@ pub struct Message {
     #[serde(default)]
     pub reply_to_message: Option<Box<Message>>,
     #[serde(default)]
+    pub external_reply: Option<ExternalReplyInfo>,
+    #[serde(default)]
     pub quote: Option<TextQuote>,
     #[serde(default)]
     pub forward_origin: Option<MessageOrigin>,
@@ -376,7 +388,8 @@ impl Message {
     pub fn text_or_caption(&self) -> &str {
         self.text
             .as_deref()
-            .or(self.caption.as_deref())
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| self.caption.as_deref().filter(|s| !s.trim().is_empty()))
             .unwrap_or("")
     }
 
@@ -393,6 +406,20 @@ impl Message {
             || self.venue.is_some()
             || self.contact.is_some()
             || self.poll.is_some()
+    }
+
+    pub fn is_forwarded(&self) -> bool {
+        self.forward_origin.is_some()
+            || self.forward_from.is_some()
+            || self.forward_from_chat.is_some()
+            || self.forward_sender_name.is_some()
+    }
+
+    pub fn is_rich_batch_item(&self) -> bool {
+        self.has_media()
+            || self.media_group_id.is_some()
+            || self.is_forwarded()
+            || self.text_or_caption().len() >= 1500
     }
 }
 

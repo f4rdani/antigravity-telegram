@@ -3,7 +3,7 @@ use crate::error::AppError;
 use crate::security::{safe_join_under, sanitize_filename};
 use crate::storage::Storage;
 use crate::telegram::api::TelegramApi;
-use crate::telegram::types::{Message, MessageOrigin};
+use crate::telegram::types::{Message, MessageOrigin, PhotoSize};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use std::path::Path;
@@ -52,6 +52,11 @@ pub async fn extract_batch_context(
                 ));
             }
             prefix_lines.push(reply_ctx);
+        } else if let Some(ext) = &msg.external_reply {
+            prefix_lines.push(format_external_reply(
+                ext,
+                msg.quote.as_ref().map(|q| q.text.as_str()),
+            ));
         } else if let Some(quote) = &msg.quote
             && !quote.text.trim().is_empty()
         {
@@ -178,16 +183,8 @@ pub async fn extract_batch_context(
                     video.width, video.height, video.duration
                 ));
             }
-            if let Some(thumb) = &video.thumbnail
-                && let Ok(tinfo) = tg.get_file(&thumb.file_id).await
-                && let Some(tfp) = &tinfo.file_path
-                && let Ok(tbytes) = tg.download_file(tfp, max_bytes).await
-            {
-                extra_blocks.push(ContentBlock::Image {
-                    data: STANDARD.encode(&tbytes),
-                    mime_type: detect_image_mime(&tbytes, "image/jpeg").to_owned(),
-                });
-            }
+            attach_thumbnail_image(tg, video.thumbnail.as_ref(), max_bytes, &mut extra_blocks)
+                .await;
         }
 
         if let Some(vnote) = &msg.video_note {
@@ -205,6 +202,8 @@ pub async fn extract_batch_context(
                     vnote.duration
                 ));
             }
+            attach_thumbnail_image(tg, vnote.thumbnail.as_ref(), max_bytes, &mut extra_blocks)
+                .await;
         }
 
         if let Some(anim) = &msg.animation {
@@ -220,6 +219,7 @@ pub async fn extract_batch_context(
                 media_labels.push(format!("animation:{clean_name}"));
                 prefix_lines.push(format!("[Attached animation/GIF saved at: {dst_str}]"));
             }
+            attach_thumbnail_image(tg, anim.thumbnail.as_ref(), max_bytes, &mut extra_blocks).await;
         }
 
         if let Some(sticker) = &msg.sticker {
@@ -309,44 +309,89 @@ pub async fn extract_batch_context(
     })
 }
 
+async fn attach_thumbnail_image(
+    tg: &dyn TelegramApi,
+    thumb: Option<&PhotoSize>,
+    max_bytes: usize,
+    extra_blocks: &mut Vec<ContentBlock>,
+) {
+    if let Some(thumb) = thumb
+        && let Ok(tinfo) = tg.get_file(&thumb.file_id).await
+        && let Some(tfp) = &tinfo.file_path
+        && let Ok(tbytes) = tg.download_file(tfp, max_bytes).await
+    {
+        extra_blocks.push(ContentBlock::Image {
+            data: STANDARD.encode(&tbytes),
+            mime_type: detect_image_mime(&tbytes, "image/jpeg").to_owned(),
+        });
+    }
+}
+
+fn format_origin_label(origin: &MessageOrigin) -> String {
+    match origin {
+        MessageOrigin::User { sender_user, .. } => {
+            format!("user: {}", sender_user.display_name())
+        }
+        MessageOrigin::HiddenUser {
+            sender_user_name, ..
+        } => sender_user_name.clone(),
+        MessageOrigin::Chat {
+            sender_chat,
+            author_signature,
+            ..
+        } => {
+            let title = sender_chat.title.as_deref().unwrap_or("Chat");
+            match author_signature {
+                Some(sig) => format!("chat '{title}' ({sig})"),
+                None => format!("chat '{title}'"),
+            }
+        }
+        MessageOrigin::Channel {
+            chat,
+            message_id,
+            author_signature,
+            ..
+        } => {
+            let title = chat.title.as_deref().unwrap_or("Channel");
+            match author_signature {
+                Some(sig) => format!("channel '{title}' #{message_id} ({sig})"),
+                None => format!("channel '{title}' #{message_id}"),
+            }
+        }
+        MessageOrigin::Unknown => "unknown origin".to_owned(),
+    }
+}
+
+fn format_external_reply(
+    ext: &crate::telegram::types::ExternalReplyInfo,
+    quote: Option<&str>,
+) -> String {
+    let source = ext
+        .origin
+        .as_ref()
+        .map(format_origin_label)
+        .or_else(|| {
+            ext.chat
+                .as_ref()
+                .map(|c| format!("chat '{}'", c.title.as_deref().unwrap_or("Chat")))
+        })
+        .unwrap_or_else(|| "external chat".to_owned());
+    let id_suffix = ext
+        .message_id
+        .map(|id| format!(" #{id}"))
+        .unwrap_or_default();
+    match quote.map(str::trim).filter(|q| !q.is_empty()) {
+        Some(q) => format!("[External reply ({source}{id_suffix}) | Quoted snippet: \"{q}\"]"),
+        None => format!("[External reply ({source}{id_suffix})]"),
+    }
+}
+
 fn format_forward_origin(msg: &Message) -> Option<String> {
     if let Some(origin) = &msg.forward_origin {
-        return Some(match origin {
-            MessageOrigin::User { sender_user, .. } => {
-                format!("[Forwarded from user: {}]", sender_user.display_name())
-            }
-            MessageOrigin::HiddenUser {
-                sender_user_name, ..
-            } => {
-                format!("[Forwarded from: {sender_user_name}]")
-            }
-            MessageOrigin::Chat {
-                sender_chat,
-                author_signature,
-                ..
-            } => {
-                let title = sender_chat.title.as_deref().unwrap_or("Chat");
-                match author_signature {
-                    Some(sig) => format!("[Forwarded from chat '{title}' ({sig})]"),
-                    None => format!("[Forwarded from chat '{title}']"),
-                }
-            }
-            MessageOrigin::Channel {
-                chat,
-                message_id,
-                author_signature,
-                ..
-            } => {
-                let title = chat.title.as_deref().unwrap_or("Channel");
-                match author_signature {
-                    Some(sig) => {
-                        format!("[Forwarded from channel '{title}' #{message_id} ({sig})]")
-                    }
-                    None => format!("[Forwarded from channel '{title}' #{message_id}]"),
-                }
-            }
-            MessageOrigin::Unknown => "[Forwarded message]".to_owned(),
-        });
+        if matches!(origin, MessageOrigin::Unknown) {
+            return Some("[Forwarded message]".to_owned());
+        }
+        return Some(format!("[Forwarded from {}]", format_origin_label(origin)));
     }
     if let Some(u) = &msg.forward_from {
         return Some(format!("[Forwarded from user: {}]", u.display_name()));
