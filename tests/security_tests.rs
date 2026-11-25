@@ -129,3 +129,36 @@ fn test_sqlite_wal_persistence_across_reopen() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_resolve_agent_send_path_allows_workspace_and_blocks_secrets() {
+    use agy_tg::security::resolve_agent_send_path;
+
+    let base = std::env::temp_dir().join(format!("agy_tg_agent_sec_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(base.join(".ssh")).unwrap();
+    fs::create_dir_all(base.join("out")).unwrap();
+
+    let ok_file = base.join("out/report.png");
+    let env_file = base.join(".env");
+    let env_prod = base.join(".env.production");
+    let ssh_key = base.join(".ssh/id_ed25519");
+    let db_file = base.join("state.db");
+    fs::write(&ok_file, b"png").unwrap();
+    fs::write(&env_file, b"SECRET=1").unwrap();
+    fs::write(&env_prod, b"SECRET=2").unwrap();
+    fs::write(&ssh_key, b"KEY").unwrap();
+    fs::write(&db_file, b"SQLITE").unwrap();
+
+    let blocked = vec![db_file.clone()];
+    let resolved = resolve_agent_send_path(&base, "out/report.png", &blocked).unwrap();
+    assert_eq!(resolved, fs::canonicalize(&ok_file).unwrap());
+
+    assert!(resolve_agent_send_path(&base, ".env", &blocked).is_err());
+    assert!(resolve_agent_send_path(&base, ".env.production", &blocked).is_err());
+    assert!(resolve_agent_send_path(&base, ".ssh/id_ed25519", &blocked).is_err());
+    assert!(resolve_agent_send_path(&base, "state.db", &blocked).is_err());
+    assert!(resolve_agent_send_path(&base, "/proc/version", &blocked).is_err());
+
+    let _ = fs::remove_dir_all(&base);
+}

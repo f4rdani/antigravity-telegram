@@ -1,11 +1,12 @@
 use crate::acp::client::AcpClient;
 use crate::acp::protocol::{PermissionOption, PermissionOutcome, RequestPermissionParams};
 use crate::markdown::escape_html;
+use crate::markdown::rich::normalize_html_to_rich_html;
 use crate::storage::Storage;
 use crate::telegram::api::TelegramApi;
 use crate::telegram::types::{
-    EditMessageTextParams, InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions,
-    SendMessageParams,
+    EditRichMessageParams, InlineKeyboardButton, InlineKeyboardMarkup, InputRichMessage,
+    SendRichMessageParams,
 };
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -116,13 +117,11 @@ impl PermissionBroker {
         }
 
         let sent = tg
-            .send_message(SendMessageParams {
+            .send_rich_message(SendRichMessageParams {
                 chat_id,
                 message_thread_id: thread_id,
-                reply_to_message_id: None,
-                text: body,
-                parse_mode: Some("HTML".to_owned()),
-                link_preview_options: Some(LinkPreviewOptions { is_disabled: true }),
+                reply_parameters: None,
+                rich_message: InputRichMessage::from_html(normalize_html_to_rich_html(&body)),
                 reply_markup: Some(InlineKeyboardMarkup {
                     inline_keyboard: rows,
                 }),
@@ -263,12 +262,12 @@ async fn cleanup_permission_message(
 ) {
     if tg.delete_message(chat_id, message_id).await.is_err() {
         let _ = tg
-            .edit_message_text(EditMessageTextParams {
+            .edit_rich_message(EditRichMessageParams {
                 chat_id,
                 message_id,
-                text: fallback_html,
-                parse_mode: Some("HTML".to_owned()),
-                link_preview_options: Some(LinkPreviewOptions { is_disabled: true }),
+                rich_message: InputRichMessage::from_html(normalize_html_to_rich_html(
+                    &fallback_html,
+                )),
                 reply_markup: None,
             })
             .await;

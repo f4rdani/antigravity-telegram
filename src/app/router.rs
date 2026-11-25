@@ -202,6 +202,61 @@ impl<T: TelegramApi + 'static> BotEngine<T> {
         let thread_key = msg.thread_key();
         let text_trim = msg.text_or_caption().trim().to_owned();
 
+        if let Some(created) = &msg.forum_topic_created {
+            let mut binding = load_binding(&self.state, chat_id, thread_key).await?;
+            let clean_name = created.name.trim().to_owned();
+            let implicit = created.is_name_implicit.unwrap_or(false);
+            binding.topic_name = Some(clean_name.clone());
+            binding.topic_name_implicit = implicit;
+            if !clean_name.is_empty()
+                && !implicit
+                && !clean_name.contains('/')
+                && !clean_name.contains('\\')
+                && !clean_name.starts_with('.')
+            {
+                let cand = self.state.config.agy.default_cwd.join(&clean_name);
+                if let Ok(canon) = std::fs::canonicalize(&cand)
+                    && canon.is_dir()
+                {
+                    binding.cwd = canon.to_string_lossy().into_owned();
+                }
+            }
+            self.state.storage.save_binding(&binding)?;
+            let label = if clean_name.is_empty() {
+                "New Topic"
+            } else {
+                clean_name.as_str()
+            };
+            let _ = send_html(
+                &self.state,
+                chat_id,
+                thread_id,
+                None,
+                &format!(
+                    "<p>📁 <b>Topic ready:</b> {}<br/><b>CWD:</b> <code>{}</code><br/><i>Send your prompt or use <code>/cwd &lt;path&gt;</code> to change workspace.</i></p>",
+                    crate::markdown::escape_html(label),
+                    crate::markdown::escape_html(&binding.cwd)
+                ),
+                None,
+            )
+            .await;
+            return Ok(());
+        }
+
+        if let Some(edited) = &msg.forum_topic_edited {
+            if let Some(name) = &edited.name {
+                let mut binding = load_binding(&self.state, chat_id, thread_key).await?;
+                binding.topic_name = Some(name.trim().to_owned());
+                binding.topic_name_implicit = false;
+                self.state.storage.save_binding(&binding)?;
+            }
+            return Ok(());
+        }
+
+        if text_trim.is_empty() && !msg.has_media() && !msg.is_forwarded() {
+            return Ok(());
+        }
+
         let awaiting = self
             .state
             .awaiting_auth

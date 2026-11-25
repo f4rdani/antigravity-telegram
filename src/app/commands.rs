@@ -46,6 +46,9 @@ pub fn build_bot_commands(dynamic: &[SlashCommandInfo]) -> Vec<BotCommand> {
     let core = [
         ("start", "Start & show remote status"),
         ("help", "Show all 1:1 agy commands"),
+        ("project", "Create or switch project topic"),
+        ("rename", "Rename current project topic"),
+        ("deltopic", "Delete current project topic"),
         ("new", "Start a new agy session (/new [path])"),
         ("resume", "Resume an existing agy session"),
         ("model", "Switch active model"),
@@ -57,9 +60,9 @@ pub fn build_bot_commands(dynamic: &[SlashCommandInfo]) -> Vec<BotCommand> {
         ("cwd", "View or change active directory"),
         ("adddir", "Add workspace directory"),
         ("verbose", "Detail level: low | medium | high"),
-        ("table", "Table mode: auto | box | cards | image"),
+        ("table", "Table mode: rich | auto | box | cards | image"),
         ("permissions", "Policy: auto | interactive | full"),
-        ("file", "Download a host file to Telegram"),
+        ("file", "Send a host file or media to Telegram"),
         ("shell", "Run shell command directly on host"),
         ("status", "Show host, ACP, and session diagnostics"),
         ("mcp", "List configured MCP servers"),
@@ -101,23 +104,7 @@ pub fn build_bot_commands(dynamic: &[SlashCommandInfo]) -> Vec<BotCommand> {
 
 pub fn render_help_html(dynamic: &[SlashCommandInfo]) -> String {
     let mut out = String::from(
-        "<b>🤖 agy-tg — Antigravity CLI 1:1 Remote</b>\n\n\
-        <b>Session &amp; Controls</b>\n\
-        • <code>/new [path]</code> — New session (optional dir)\n\
-        • <code>/resume</code> — Browse &amp; resume saved sessions\n\
-        • <code>/model</code> · <code>/effort</code> · <code>/mode</code> — Live switchers\n\
-        • <code>/stop</code> — Interrupt current turn (or react 🛑)\n\
-        • <code>/context</code> — Live token window bar\n\n\
-        <b>Workspace &amp; Host Tools</b>\n\
-        • <code>/cwd [path]</code> · <code>/adddir &lt;path&gt;</code>\n\
-        • <code>/diff [args]</code> — Git diff &amp; patch export\n\
-        • <code>/file &lt;path&gt;</code> — Send file to Telegram\n\
-        • <code>/shell &lt;cmd&gt;</code> or <code>!&lt;cmd&gt;</code> — Direct bash\n\n\
-        <b>Rendering, Auth &amp; Security</b>\n\
-        • <code>/verbose [low|medium|high]</code>\n\
-        • <code>/table [auto|box|cards|image]</code>\n\
-        • <code>/permissions [auto|interactive|full]</code>\n\
-        • <code>/login</code> · <code>/logout</code> · <code>/status</code> · <code>/mcp</code> · <code>/plugins</code> · <code>/usage</code>\n",
+        "<h3>🤖 agy-tg — Antigravity CLI 1:1 Remote</h3>        <p><b>Projects &amp; Topics (Sidebar)</b><br/>        • <code>/project &lt;name_or_path&gt;</code> — Create project topic &amp; bind workspace<br/>        • <code>/rename &lt;name&gt;</code> — Rename current topic<br/>        • <code>/deltopic</code> — Delete current project topic</p>        <p><b>Session &amp; Controls</b><br/>        • <code>/new [path]</code> — New session (optional dir)<br/>        • <code>/resume</code> — Browse &amp; resume saved sessions<br/>        • <code>/model</code> · <code>/effort</code> · <code>/mode</code> — Live switchers<br/>        • <code>/stop</code> — Interrupt current turn (or react 🛑)<br/>        • <code>/context</code> — Live token window bar</p>        <p><b>Workspace &amp; Host Tools</b><br/>        • <code>/cwd [path]</code> · <code>/adddir &lt;path&gt;</code><br/>        • <code>/diff [args]</code> — Git diff &amp; patch export<br/>        • <code>/file [--photo|--video|--audio|--voice|--animation] &lt;path&gt;</code> — Send file to Telegram<br/>        • <code>/shell &lt;cmd&gt;</code> or <code>!&lt;cmd&gt;</code> — Direct bash</p>        <p><b>Rendering, Auth &amp; Security</b><br/>        • <code>/verbose [low|medium|high]</code><br/>        • <code>/table [rich|auto|box|cards|image]</code><br/>        • <code>/permissions [auto|interactive|full]</code><br/>        • <code>/login</code> · <code>/logout</code> · <code>/status</code> · <code>/mcp</code> · <code>/plugins</code> · <code>/usage</code></p>",
     );
     if !dynamic.is_empty() {
         let names: Vec<String> = dynamic
@@ -126,7 +113,7 @@ pub fn render_help_html(dynamic: &[SlashCommandInfo]) -> String {
             .map(|c| format!("<code>/{}</code>", escape_html(&c.name)))
             .collect();
         out.push_str(&format!(
-            "\n<b>Native agy Commands</b>\n{}",
+            "<p><b>Native agy Commands</b><br/>{}</p>",
             names.join(" · ")
         ));
     }
@@ -290,16 +277,7 @@ pub async fn collect_host_status(
     };
 
     format!(
-        "<b>🖥 Host &amp; ACP Status</b>\n\
-        • <b>ACP:</b> {}\n\
-        • <b>Session:</b> <code>{}</code>\n\
-        • <b>CWD:</b> <code>{}</code>\n\
-        • <b>Model:</b> <code>{}</code>\n\
-        • <b>Mode:</b> <code>{}</code> · <b>Policy:</b> <code>{}</code>\n\
-        • <b>Render:</b> verbose=<code>{}</code> · table=<code>{}</code>\n\
-        • <b>Load:</b> <code>{}</code>\n\
-        • <b>Memory:</b> <code>{}</code>\n\
-        • <b>Disk /data:</b> <code>{}</code>",
+        "<h3>🖥 Host &amp; ACP Status</h3>        <table bordered striped>        <tr><th>Component</th><th>Value</th></tr>        <tr><td><b>ACP</b></td><td>{}</td></tr>        <tr><td><b>Session</b></td><td><code>{}</code></td></tr>        <tr><td><b>CWD</b></td><td><code>{}</code></td></tr>        <tr><td><b>Model</b></td><td><code>{}</code></td></tr>        <tr><td><b>Mode / Policy</b></td><td><code>{}</code> · <code>{}</code></td></tr>        <tr><td><b>Render</b></td><td>verbose=<code>{}</code> · table=<code>{}</code></td></tr>        <tr><td><b>Load</b></td><td><code>{}</code></td></tr>        <tr><td><b>Memory</b></td><td><code>{}</code></td></tr>        <tr><td><b>Disk /data</b></td><td><code>{}</code></td></tr>        </table>",
         escape_html(&acp_str),
         escape_html(binding.session_id.as_deref().unwrap_or("none")),
         escape_html(&binding.cwd),
@@ -386,9 +364,12 @@ pub fn format_usage_html(raw: &str) -> String {
         );
     }
 
-    let mut out = String::from("<b>📈 agy Usage / Quota</b>");
+    let mut out = String::from("<h3>📈 agy Usage / Quota</h3>");
     for (group, rows) in groups {
-        out.push_str(&format!("\n\n<b>{}</b>", escape_html(&group)));
+        out.push_str(&format!(
+            "<p><b>{}</b></p><table bordered striped><tr><th>Model</th><th>Remaining</th><th>Reset</th></tr>",
+            escape_html(&group)
+        ));
         for row in rows {
             let bar = render_usage_bar(row.pct);
             let pct_label = if (row.pct - row.pct.round()).abs() < 0.05 {
@@ -396,17 +377,17 @@ pub fn format_usage_html(raw: &str) -> String {
             } else {
                 format!("{:.1}%", row.pct)
             };
+            let reset_cell = if row.reset.is_empty() {
+                "-".to_owned()
+            } else {
+                format!("<code>{}</code>", escape_html(&row.reset))
+            };
             out.push_str(&format!(
-                "\n• <b>{}:</b> <code>[{bar}]</code> <b>{pct_label}</b>",
+                "<tr><td><b>{}</b></td><td><code>[{bar}]</code> <b>{pct_label}</b></td><td>{reset_cell}</td></tr>",
                 escape_html(&row.metric)
             ));
-            if !row.reset.is_empty() {
-                out.push_str(&format!(
-                    "\n  Reset: <code>{}</code>",
-                    escape_html(&row.reset)
-                ));
-            }
         }
+        out.push_str("</table>");
     }
     out
 }

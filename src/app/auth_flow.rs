@@ -2,13 +2,16 @@ use crate::acp::auth::LoginSession;
 use crate::acp::protocol::NewSessionResult;
 use crate::app::state::{AwaitingAuth, EngineState, SessionMeta};
 use crate::error::{AppError, VerificationLink};
-use crate::markdown::chunker::chunk_telegram_html;
 use crate::markdown::escape_html;
+use crate::markdown::rich::{
+    RICH_MAX_BLOCKS, RICH_MAX_CHARS, chunk_rich_blocks, normalize_html_to_rich_blocks,
+    normalize_html_to_rich_html,
+};
 use crate::storage::BindingRecord;
 use crate::telegram::api::TelegramApi;
 use crate::telegram::types::{
-    EditMessageTextParams, InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions, Message,
-    SendMessageParams,
+    EditRichMessageParams, InlineKeyboardButton, InlineKeyboardMarkup, InputRichMessage, Message,
+    ReplyParameters, SendRichMessageParams,
 };
 use std::path::Path;
 use tokio::time::Instant;
@@ -44,12 +47,22 @@ pub async fn send_html<T: TelegramApi>(
     html: &str,
     markup: Option<InlineKeyboardMarkup>,
 ) -> Result<Message, AppError> {
-    let chunks = chunk_telegram_html(html, 3950);
+    let blocks = normalize_html_to_rich_blocks(html);
+    let chunks = chunk_rich_blocks(&blocks, RICH_MAX_CHARS, RICH_MAX_BLOCKS);
     let chunks = if chunks.is_empty() {
-        vec![html.to_owned()]
+        let fallback = html.trim();
+        if fallback.is_empty() {
+            vec!["<p>(empty)</p>".to_owned()]
+        } else {
+            vec![format!("<p>{}</p>", escape_html(fallback))]
+        }
     } else {
         chunks
     };
+    let reply_parameters = reply_to.map(|message_id| ReplyParameters {
+        message_id,
+        allow_sending_without_reply: Some(true),
+    });
     let last_idx = chunks.len() - 1;
     let mut first_msg = None;
     for (idx, chunk) in chunks.into_iter().enumerate() {
@@ -60,13 +73,11 @@ pub async fn send_html<T: TelegramApi>(
         };
         let sent = state
             .tg
-            .send_message(SendMessageParams {
+            .send_rich_message(SendRichMessageParams {
                 chat_id,
                 message_thread_id: thread_id,
-                reply_to_message_id: reply_to,
-                text: chunk,
-                parse_mode: Some("HTML".to_owned()),
-                link_preview_options: Some(LinkPreviewOptions { is_disabled: true }),
+                reply_parameters: reply_parameters.clone(),
+                rich_message: InputRichMessage::from_html(chunk),
                 reply_markup: mk,
             })
             .await?;
@@ -77,10 +88,32 @@ pub async fn send_html<T: TelegramApi>(
     first_msg.ok_or_else(|| AppError::Config("empty message".to_owned()))
 }
 
+pub async fn build_session_mcp_servers<T>(
+    state: &EngineState<T>,
+    binding: &BindingRecord,
+) -> Vec<serde_json::Value> {
+    let guard = state.ipc_bridge.lock().await;
+    let Some(cfg) = guard.as_ref() else {
+        return Vec::new();
+    };
+    let thread_id = if binding.thread_id == 0 {
+        None
+    } else {
+        Some(binding.thread_id)
+    };
+    vec![crate::ipc::build_mcp_server_entry(
+        cfg,
+        binding.chat_id,
+        thread_id,
+        &binding.cwd,
+    )]
+}
+
 pub async fn ensure_session_for_binding<T: TelegramApi>(
     state: &EngineState<T>,
     binding: &mut BindingRecord,
 ) -> Result<String, AppError> {
+    let mcp_servers = build_session_mcp_servers(state, binding).await;
     if let Some(sid) = &binding.session_id {
         let has_meta = state.sessions.lock().await.contains_key(sid);
         if has_meta && state.acp.is_alive().await {
@@ -91,7 +124,11 @@ pub async fn ensure_session_for_binding<T: TelegramApi>(
                 .insert((binding.chat_id, binding.thread_id), sid.clone());
             return Ok(sid.clone());
         }
-        match state.acp.resume_session(sid, Path::new(&binding.cwd)).await {
+        match state
+            .acp
+            .resume_session(sid, Path::new(&binding.cwd), mcp_servers.clone())
+            .await
+        {
             Ok(res) => {
                 register_new_session_meta(state, binding, res).await?;
                 return Ok(binding.session_id.clone().unwrap_or_default());
@@ -114,6 +151,7 @@ pub async fn ensure_session_for_binding<T: TelegramApi>(
             Path::new(&binding.cwd),
             &extra,
             &state.config.agy.system_prompt_append,
+            mcp_servers,
         )
         .await?;
     register_new_session_meta(state, binding, res).await
@@ -223,12 +261,10 @@ pub async fn send_verification_required_card<T: TelegramApi>(
     if let Some(mid) = placeholder_id
         && state
             .tg
-            .edit_message_text(EditMessageTextParams {
+            .edit_rich_message(EditRichMessageParams {
                 chat_id,
                 message_id: mid,
-                text: body.clone(),
-                parse_mode: Some("HTML".to_owned()),
-                link_preview_options: Some(LinkPreviewOptions { is_disabled: true }),
+                rich_message: InputRichMessage::from_html(normalize_html_to_rich_html(&body)),
                 reply_markup: Some(markup.clone()),
             })
             .await

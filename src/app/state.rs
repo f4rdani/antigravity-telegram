@@ -121,6 +121,9 @@ pub struct EngineState<T> {
     pub next_turn_id: AtomicU64,
     pub synced_commands: Arc<Mutex<Vec<String>>>,
     pub known_agy_commands: Arc<Mutex<Vec<SlashCommandInfo>>>,
+    pub bot_username: Arc<Mutex<Option<String>>>,
+    pub ipc_bridge: Arc<Mutex<Option<crate::ipc::IpcBridgeConfig>>>,
+    pub media_sent_turns: Arc<Mutex<HashSet<(i64, i64)>>>,
 }
 
 impl<T> EngineState<T> {
@@ -151,6 +154,31 @@ impl<T> EngineState<T> {
             next_turn_id: AtomicU64::new(1),
             synced_commands: Arc::new(Mutex::new(Vec::new())),
             known_agy_commands: Arc::new(Mutex::new(Vec::new())),
+            bot_username: Arc::new(Mutex::new(None)),
+            ipc_bridge: Arc::new(Mutex::new(None)),
+            media_sent_turns: Arc::new(Mutex::new(HashSet::new())),
         }
+    }
+
+    pub async fn mark_media_sent(&self, chat_id: i64, thread_key: i64) {
+        self.media_sent_turns
+            .lock()
+            .await
+            .insert((chat_id, thread_key));
+    }
+
+    pub async fn take_media_sent(&self, chat_id: i64, thread_key: i64) -> bool {
+        self.media_sent_turns
+            .lock()
+            .await
+            .remove(&(chat_id, thread_key))
+    }
+
+    pub async fn set_bot_username(&self, username: Option<String>) {
+        *self.bot_username.lock().await = username;
+    }
+
+    pub async fn set_ipc_bridge(&self, cfg: crate::ipc::IpcBridgeConfig) {
+        *self.ipc_bridge.lock().await = Some(cfg);
     }
 }

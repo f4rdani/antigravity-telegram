@@ -13,6 +13,12 @@ pub struct User {
     pub last_name: Option<String>,
     #[serde(default)]
     pub username: Option<String>,
+    #[serde(default)]
+    pub has_topics_enabled: bool,
+    #[serde(default)]
+    pub allows_users_to_create_topics: bool,
+    #[serde(default)]
+    pub has_topic_sidebar: bool,
 }
 
 impl User {
@@ -335,6 +341,12 @@ pub struct Message {
     #[serde(default)]
     pub is_topic_message: Option<bool>,
     #[serde(default)]
+    pub forum_topic_created: Option<ForumTopicCreated>,
+    #[serde(default)]
+    pub forum_topic_edited: Option<ForumTopicEdited>,
+    #[serde(default)]
+    pub rich_message: Option<Value>,
+    #[serde(default)]
     pub text: Option<String>,
     #[serde(default)]
     pub caption: Option<String>,
@@ -502,40 +514,6 @@ pub struct BotCommand {
     pub description: String,
 }
 
-#[derive(Debug, Clone, Default, Serialize)]
-pub struct LinkPreviewOptions {
-    pub is_disabled: bool,
-}
-
-#[derive(Debug, Clone, Default, Serialize)]
-pub struct SendMessageParams {
-    pub chat_id: i64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub message_thread_id: Option<i64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub reply_to_message_id: Option<i64>,
-    pub text: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub parse_mode: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub link_preview_options: Option<LinkPreviewOptions>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub reply_markup: Option<InlineKeyboardMarkup>,
-}
-
-#[derive(Debug, Clone, Default, Serialize)]
-pub struct EditMessageTextParams {
-    pub chat_id: i64,
-    pub message_id: i64,
-    pub text: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub parse_mode: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub link_preview_options: Option<LinkPreviewOptions>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub reply_markup: Option<InlineKeyboardMarkup>,
-}
-
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct TelegramFile {
     pub file_id: String,
@@ -562,4 +540,162 @@ pub struct TelegramResponse<T> {
     pub description: Option<String>,
     #[serde(default)]
     pub parameters: Option<ResponseParameters>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct ForumTopicCreated {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub icon_color: Option<i64>,
+    #[serde(default)]
+    pub icon_custom_emoji_id: Option<String>,
+    #[serde(default)]
+    pub is_name_implicit: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct ForumTopicEdited {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub icon_custom_emoji_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct ForumTopic {
+    pub message_thread_id: i64,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub icon_color: Option<i64>,
+    #[serde(default)]
+    pub icon_custom_emoji_id: Option<String>,
+    #[serde(default)]
+    pub is_name_implicit: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct SetMySettingsParams {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub has_topics_enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allows_users_to_create_topics: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub has_topic_sidebar: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ReplyParameters {
+    pub message_id: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allow_sending_without_reply: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct InputRichMessage {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub html: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub markdown: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skip_entity_detection: Option<bool>,
+}
+
+impl InputRichMessage {
+    pub fn from_html(html: impl Into<String>) -> Self {
+        Self {
+            html: Some(html.into()),
+            markdown: None,
+            skip_entity_detection: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct SendRichMessageParams {
+    pub chat_id: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message_thread_id: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reply_parameters: Option<ReplyParameters>,
+    pub rich_message: InputRichMessage,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reply_markup: Option<InlineKeyboardMarkup>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct EditRichMessageParams {
+    pub chat_id: i64,
+    pub message_id: i64,
+    pub rich_message: InputRichMessage,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reply_markup: Option<InlineKeyboardMarkup>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum MediaKind {
+    #[default]
+    Auto,
+    Document,
+    Photo,
+    Video,
+    Audio,
+    Voice,
+    Animation,
+}
+
+impl MediaKind {
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "document" | "doc" | "file" => Self::Document,
+            "photo" | "image" | "img" => Self::Photo,
+            "video" | "mp4" => Self::Video,
+            "audio" | "music" => Self::Audio,
+            "voice" | "voicenote" => Self::Voice,
+            "animation" | "gif" => Self::Animation,
+            _ => Self::Auto,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Document => "document",
+            Self::Photo => "photo",
+            Self::Video => "video",
+            Self::Audio => "audio",
+            Self::Voice => "voice",
+            Self::Animation => "animation",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SendFileRequest {
+    pub chat_id: i64,
+    pub thread_id: Option<i64>,
+    pub reply_to: Option<i64>,
+    pub filename: String,
+    pub bytes: Vec<u8>,
+    pub mime_type: String,
+    pub caption: Option<String>,
+    pub has_spoiler: bool,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub duration: Option<u32>,
+    pub title: Option<String>,
+    pub performer: Option<String>,
+    pub markup: Option<InlineKeyboardMarkup>,
+}
+
+#[derive(Debug, Clone)]
+pub struct MediaGroupItem {
+    pub kind: MediaKind,
+    pub filename: String,
+    pub bytes: Vec<u8>,
+    pub mime_type: String,
+    pub caption: Option<String>,
+    pub has_spoiler: bool,
 }

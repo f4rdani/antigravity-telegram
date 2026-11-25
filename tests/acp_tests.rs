@@ -223,11 +223,11 @@ for line in sys.stdin:
     let init = client.connect_and_initialize().await.unwrap();
     assert_eq!(init.agent_info.name, "Mock ACP");
 
-    let unauth = client.new_session(&dir, &[], "").await;
+    let unauth = client.new_session(&dir, &[], "", Vec::new()).await;
     assert!(matches!(unauth, Err(AppError::AuthRequired)));
 
     fs::write(&auth_flag, "1").unwrap();
-    let sess = client.new_session(&dir, &[], "").await.unwrap();
+    let sess = client.new_session(&dir, &[], "", Vec::new()).await.unwrap();
     assert_eq!(sess.session_id, "sess-mock-1");
 
     let opt_res = client
@@ -296,7 +296,10 @@ for line in sys.stdin:
 
     client.shutdown().await;
     assert!(!client.is_alive().await);
-    let resumed = client.resume_session("sess-mock-1", &dir).await.unwrap();
+    let resumed = client
+        .resume_session("sess-mock-1", &dir, Vec::new())
+        .await
+        .unwrap();
     assert_eq!(resumed.session_id, "sess-mock-1");
 
     client.shutdown().await;

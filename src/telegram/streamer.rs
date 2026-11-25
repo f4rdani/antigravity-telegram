@@ -1,15 +1,18 @@
 use crate::acp::protocol::{SessionUpdate, ToolCallPayload};
 use crate::config::{TableMode, Verbosity};
 use crate::error::AppError;
-use crate::markdown::chunker::chunk_telegram_html;
+use crate::markdown::rich::{
+    RICH_MAX_BLOCKS, RICH_MAX_CHARS, chunk_rich_blocks, compile_markdown_to_rich_blocks,
+    normalize_html_to_rich_blocks, render_rich_markdown_to_chunks,
+};
 use crate::markdown::{
     CapturedTable, RenderOptions, escape_html, format_plan_checklist, format_thinking_block,
-    format_tokens, format_tool_block, render_markdown_to_telegram,
+    format_tokens, format_tool_block,
 };
 use crate::telegram::api::TelegramApi;
 use crate::telegram::types::{
-    EditMessageTextParams, InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions,
-    SendMessageParams,
+    EditRichMessageParams, InlineKeyboardButton, InlineKeyboardMarkup, InputRichMessage,
+    ReplyParameters, SendRichMessageParams,
 };
 use lru::LruCache;
 use serde_json::Value;
@@ -72,14 +75,16 @@ impl TurnStreamer {
         turn_id: u64,
     ) -> Result<(), AppError> {
         let markup = stop_keyboard(turn_id);
+        let reply_parameters = reply_to.map(|message_id| ReplyParameters {
+            message_id,
+            allow_sending_without_reply: Some(true),
+        });
         let msg = tg
-            .send_message(SendMessageParams {
+            .send_rich_message(SendRichMessageParams {
                 chat_id,
                 message_thread_id: thread_id,
-                reply_to_message_id: reply_to,
-                text: "⏳ <b>Thinking…</b>".to_owned(),
-                parse_mode: Some("HTML".to_owned()),
-                link_preview_options: Some(LinkPreviewOptions { is_disabled: true }),
+                reply_parameters,
+                rich_message: InputRichMessage::from_html("<p>⏳ <b>Thinking…</b></p>"),
                 reply_markup: Some(markup),
             })
             .await?;
@@ -183,12 +188,10 @@ impl TurnStreamer {
         self.last_hash = h;
 
         let res = tg
-            .edit_message_preview(EditMessageTextParams {
+            .edit_rich_message_preview(EditRichMessageParams {
                 chat_id,
                 message_id: msg_id,
-                text: preview,
-                parse_mode: Some("HTML".to_owned()),
-                link_preview_options: Some(LinkPreviewOptions { is_disabled: true }),
+                rich_message: InputRichMessage::from_html(preview),
                 reply_markup: Some(stop_keyboard(turn_id)),
             })
             .await;
@@ -242,28 +245,31 @@ impl TurnStreamer {
         }
 
         if !self.answer_text.trim().is_empty() {
-            let tail_md = tail_markdown_fence_safe(self.answer_text.trim(), 2400);
-            let rendered = render_markdown_to_telegram(
+            let tail_md = tail_markdown_fence_safe(self.answer_text.trim(), 6000);
+            let rendered = render_rich_markdown_to_chunks(
                 &tail_md,
                 &RenderOptions {
-                    table_mode: TableMode::Cards,
+                    table_mode: TableMode::Rich,
                     max_box_width: 48,
-                    max_utf16: 3100,
+                    max_utf16: 3950,
                 },
             );
-            if let Some(first) = rendered.html_chunks.last() {
-                parts.push(first.clone());
+            if let Some(last) = rendered.html_chunks.last() {
+                parts.push(last.clone());
             }
         } else if parts.is_empty() {
-            parts.push("⏳ <b>Thinking…</b>".to_owned());
+            parts.push("<p>⏳ <b>Thinking…</b></p>".to_owned());
         }
 
-        parts.push("<i>⏳ Streaming…</i>".to_owned());
-        let joined = parts.join("\n\n");
-        let safe = chunk_telegram_html(&joined, 3850);
+        parts.push("<p><i>⏳ Streaming…</i></p>".to_owned());
+        let mut blocks = Vec::new();
+        for p in parts {
+            blocks.extend(normalize_html_to_rich_blocks(&p));
+        }
+        let safe = chunk_rich_blocks(&blocks, 24_000, 300);
         safe.into_iter()
             .next()
-            .unwrap_or_else(|| "⏳ <b>Thinking…</b>".to_owned())
+            .unwrap_or_else(|| "<p>⏳ <b>Thinking…</b></p>".to_owned())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -329,19 +335,17 @@ impl TurnStreamer {
         }
 
         let answer_trimmed = self.answer_text.trim();
-        let rendered = if answer_trimmed.is_empty() {
-            render_markdown_to_telegram("*(No text output)*", render_opts)
+        let (answer_blocks, captured_tables) = if answer_trimmed.is_empty() {
+            compile_markdown_to_rich_blocks("*(No text output)*", render_opts)
         } else {
-            render_markdown_to_telegram(answer_trimmed, render_opts)
+            compile_markdown_to_rich_blocks(answer_trimmed, render_opts)
         };
 
-        let prefix_html = sections.join("\n\n");
-        let mut full_html = String::new();
-        if !prefix_html.is_empty() {
-            full_html.push_str(&prefix_html);
-            full_html.push_str("\n\n");
+        let mut all_blocks = Vec::new();
+        for s in sections {
+            all_blocks.extend(normalize_html_to_rich_blocks(&s));
         }
-        full_html.push_str(&rendered.html_chunks.join("\n\n"));
+        all_blocks.extend(answer_blocks);
 
         let elapsed = self.started_at.elapsed().as_secs_f32();
         let status_icon = if stop_reason == "cancelled" {
@@ -361,37 +365,37 @@ impl TurnStreamer {
             String::new()
         };
         let footer = format!(
-            "\n\n<i>{status_icon} {elapsed:.1}s{ctx_part}{tool_part} · {} · {}</i>",
+            "<footer>{status_icon} {elapsed:.1}s{ctx_part}{tool_part} · {} · {}</footer>",
             escape_html(model_label),
             escape_html(mode_label)
         );
-        full_html.push_str(&footer);
+        all_blocks.push(footer);
 
-        let chunks = chunk_telegram_html(&full_html, render_opts.max_utf16);
+        let chunks = chunk_rich_blocks(&all_blocks, RICH_MAX_CHARS, RICH_MAX_BLOCKS);
         let chunks = if chunks.is_empty() {
-            vec!["<i>✓ Done</i>".to_owned()]
+            vec!["<footer>✓ Done</footer>".to_owned()]
         } else {
             chunks
         };
 
-        if !rendered.tables.is_empty() {
+        if !captured_tables.is_empty() {
             let mut cache = table_cache.lock().await;
-            for t in &rendered.tables {
+            for t in &captured_tables {
                 cache.put(t.id.clone(), t.clone());
             }
         }
 
         let table_markup = if enable_png_button
+            && !render_opts.table_mode.uses_rich_tables()
             && render_opts.table_mode != TableMode::Image
-            && !rendered.tables.is_empty()
+            && !captured_tables.is_empty()
         {
-            let buttons: Vec<InlineKeyboardButton> = rendered
-                .tables
+            let buttons: Vec<InlineKeyboardButton> = captured_tables
                 .iter()
                 .take(4)
                 .enumerate()
                 .map(|(i, t)| {
-                    let label = if rendered.tables.len() == 1 {
+                    let label = if captured_tables.len() == 1 {
                         "🖼 Table PNG".to_owned()
                     } else {
                         format!("🖼 Table #{} PNG", i + 1)
@@ -406,6 +410,10 @@ impl TurnStreamer {
             None
         };
 
+        let reply_parameters = reply_to.map(|message_id| ReplyParameters {
+            message_id,
+            allow_sending_without_reply: Some(true),
+        });
         let last_idx = chunks.len() - 1;
         let mut primary_message_id = self.placeholder_msg_id;
 
@@ -419,12 +427,10 @@ impl TurnStreamer {
                 && let Some(msg_id) = self.placeholder_msg_id
             {
                 let edit_res = tg
-                    .edit_message_text(EditMessageTextParams {
+                    .edit_rich_message(EditRichMessageParams {
                         chat_id,
                         message_id: msg_id,
-                        text: chunk.clone(),
-                        parse_mode: Some("HTML".to_owned()),
-                        link_preview_options: Some(LinkPreviewOptions { is_disabled: true }),
+                        rich_message: InputRichMessage::from_html(chunk.clone()),
                         reply_markup: markup.clone(),
                     })
                     .await;
@@ -433,13 +439,11 @@ impl TurnStreamer {
                 }
             }
             let sent = tg
-                .send_message(SendMessageParams {
+                .send_rich_message(SendRichMessageParams {
                     chat_id,
                     message_thread_id: thread_id,
-                    reply_to_message_id: reply_to,
-                    text: chunk,
-                    parse_mode: Some("HTML".to_owned()),
-                    link_preview_options: Some(LinkPreviewOptions { is_disabled: true }),
+                    reply_parameters: reply_parameters.clone(),
+                    rich_message: InputRichMessage::from_html(chunk),
                     reply_markup: markup,
                 })
                 .await?;
@@ -449,8 +453,8 @@ impl TurnStreamer {
         }
 
         #[cfg(feature = "table-image")]
-        if render_opts.table_mode == TableMode::Image && !rendered.tables.is_empty() {
-            for (i, t) in rendered.tables.iter().take(4).enumerate() {
+        if render_opts.table_mode == TableMode::Image && !captured_tables.is_empty() {
+            for (i, t) in captured_tables.iter().take(4).enumerate() {
                 if let Ok(png) = crate::markdown::table_image::render_table_png(t) {
                     let fname = format!("table_{}.png", i + 1);
                     let cap = format!("🖼 Table #{}", i + 1);
@@ -472,7 +476,7 @@ impl TurnStreamer {
         Ok(FinalizedTurn {
             plain_summary: answer_trimmed.to_owned(),
             primary_message_id,
-            captured_tables: rendered.tables,
+            captured_tables,
         })
     }
 }

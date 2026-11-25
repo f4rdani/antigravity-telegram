@@ -216,3 +216,90 @@ fn test_tail_chars_word_boundary_and_fence_safety() {
         .unwrap();
     assert!(prose > pre_close);
 }
+
+#[test]
+fn test_rich_compiler_renders_two_tables_like_screenshot_and_compact_wide() {
+    let md = "\
+### 📋 Spesifikasi Video\n\n\
+| Parameter | Keterangan |\n\
+| --- | --- |\n\
+| Judul Hook | \"POCONG DI GOOGLE MAPS?!\" |\n\
+| Rasio & Resolusi | 1080 x 1920 (Vertikal 9:16 Shorts / TikTok / Reels) |\n\
+| Durasi | 47.1 detik |\n\
+| Ukuran File | 12.9 MB |\n\
+| Audio | Voiceover Bahasa Indonesia natural (`id-ID-GadisNeural`) + SFX |\n\
+| Skor Audit QC Multimodal | 87.0 / 100 (VERDICT: PASS ✅) |\n\n\
+### 🎞 Cuplikan Frame Tiap Adegan\n\n\
+| Scene 1: Hook Opening (1.5s) | Scene 2: Cuplikan Podcast (7.0s) |\n\
+| --- | --- |\n\
+| `Scene 1` | `Scene 2` |\n\
+| **Scene 3: Breakdown Fakta** | **Scene 4: Closing CTA** |\n\
+| `Scene 3` | `Scene 4` |\n\n\
+Silakan klik tautan di atas.\n";
+
+    let out = agy_tg::markdown::rich::render_rich_markdown_to_chunks(
+        md,
+        &RenderOptions {
+            table_mode: TableMode::Rich,
+            max_box_width: 48,
+            max_utf16: 3950,
+        },
+    );
+    assert_eq!(out.tables.len(), 2);
+    assert_eq!(out.html_chunks.len(), 1);
+    let html = &out.html_chunks[0];
+    assert_eq!(html.matches("<table bordered striped>").count(), 2);
+    assert!(html.contains("<th>Parameter</th><th>Keterangan</th>"));
+    assert!(html.contains("<code>id-ID-GadisNeural</code>"));
+    assert!(html.contains("<h3>🎞 Cuplikan Frame Tiap Adegan</h3>"));
+    assert!(html.contains("<p>Silakan klik tautan di atas.</p>"));
+    assert!(!html.contains('┌'));
+
+    let wide5 =
+        "| C1 | C2 | C3 | C4 | C5 |\n| :--- | :---: | ---: | --- | --- |\n| a | b | c | d | e |\n";
+    let out5 =
+        agy_tg::markdown::rich::render_rich_markdown_to_chunks(wide5, &RenderOptions::default());
+    assert!(out5.html_chunks[0].contains("<table bordered striped compact>"));
+    assert!(out5.html_chunks[0].contains("<th align=\"center\">C2</th>"));
+    assert!(out5.html_chunks[0].contains("<th align=\"right\">C3</th>"));
+}
+
+#[test]
+fn test_rich_compiler_over_20_cols_and_chunk_splitting_and_blockquote_br() {
+    let headers: Vec<String> = (1..=21).map(|i| format!("H{i}")).collect();
+    let dashes: Vec<String> = (1..=21).map(|_| "---".to_owned()).collect();
+    let vals: Vec<String> = (1..=21).map(|i| format!("V{i}")).collect();
+    let md21 = format!(
+        "| {} |\n| {} |\n| {} |\n",
+        headers.join(" | "),
+        dashes.join(" | "),
+        vals.join(" | ")
+    );
+    let out21 =
+        agy_tg::markdown::rich::render_rich_markdown_to_chunks(&md21, &RenderOptions::default());
+    assert!(!out21.html_chunks[0].contains("<table"));
+    assert!(out21.html_chunks[0].contains("<ul><li><b>Row 1:</b>"));
+
+    let mut rows_md = String::from("| Key | Value |\n| --- | --- |\n");
+    for i in 0..420 {
+        rows_md.push_str(&format!("| k{i} | value_{i} |\n"));
+    }
+    let split =
+        agy_tg::markdown::rich::render_rich_markdown_to_chunks(&rows_md, &RenderOptions::default());
+    assert!(split.html_chunks.len() >= 2);
+    for ch in &split.html_chunks {
+        assert!(ch.chars().count() <= 28_000);
+        assert!(ch.contains("<tr><th>Key</th><th>Value</th></tr>"));
+        assert_eq!(
+            ch.matches("<table bordered striped>").count(),
+            ch.matches("</table>").count()
+        );
+    }
+
+    let blocks = agy_tg::markdown::rich::normalize_html_to_rich_blocks(
+        "<blockquote>💭 <b>Thinking</b>\nline1\nline2</blockquote>\n\n<pre>fn a() {\n  1\n}</pre>",
+    );
+    assert_eq!(blocks.len(), 2);
+    assert!(blocks[0].contains("<br/>line1<br/>line2"));
+    assert!(blocks[1].contains("fn a() {\n  1\n}"));
+}

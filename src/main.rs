@@ -42,14 +42,23 @@ enum Commands {
         #[arg(long)]
         png_out: Option<PathBuf>,
     },
+    McpBridge,
 }
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    let cli = Cli::parse();
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    if matches!(cli.command, Commands::McpBridge) {
+        tracing_subscriber::fmt()
+            .with_writer(std::io::stderr)
+            .with_env_filter(filter)
+            .init();
+        agy_tg::mcp_bridge::run_mcp_bridge().await?;
+        return Ok(());
+    }
     tracing_subscriber::fmt().with_env_filter(filter).init();
 
-    let cli = Cli::parse();
     match cli.command {
         Commands::Run { config } => run_daemon(config).await?,
         Commands::Check { config } => run_check(config).await?,
@@ -58,6 +67,7 @@ async fn main() -> anyhow::Result<()> {
             table_mode,
             png_out,
         } => run_render_test(file, table_mode, png_out)?,
+        Commands::McpBridge => unreachable!(),
     }
     Ok(())
 }
@@ -76,7 +86,42 @@ async fn run_daemon(config_path: PathBuf) -> Result<(), AppError> {
         Arc::clone(&redactor),
     )?);
     let me = tg.get_me().await?;
-    tracing::info!(bot_id = me.id, username = ?me.username, "telegram bot authenticated");
+    tracing::info!(
+        bot_id = me.id,
+        username = ?me.username,
+        has_topics_enabled = me.has_topics_enabled,
+        has_topic_sidebar = me.has_topic_sidebar,
+        "telegram bot authenticated"
+    );
+
+    if let Err(e) = tg
+        .set_my_settings(agy_tg::telegram::types::SetMySettingsParams {
+            has_topics_enabled: Some(cfg.telegram.enable_private_topics),
+            allows_users_to_create_topics: Some(cfg.telegram.allow_user_create_topics),
+            has_topic_sidebar: Some(cfg.telegram.enable_topic_sidebar),
+        })
+        .await
+    {
+        tracing::warn!(error = %e, "setMySettings call failed; continuing");
+    } else {
+        tracing::info!(
+            enable_private_topics = cfg.telegram.enable_private_topics,
+            allow_user_create_topics = cfg.telegram.allow_user_create_topics,
+            enable_topic_sidebar = cfg.telegram.enable_topic_sidebar,
+            "telegram private topic settings updated"
+        );
+    }
+
+    let socket_path = cfg
+        .storage
+        .db_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("/tmp"))
+        .join("ipc.sock");
+    let ipc_token = agy_tg::ipc::generate_random_token_hex();
+    let binary_path =
+        std::env::current_exe().unwrap_or_else(|_| PathBuf::from("/data/home/.local/bin/agy-tg"));
 
     let (ev_tx, ev_rx) = mpsc::unbounded_channel();
     let acp = Arc::new(AcpClient::new(
@@ -87,6 +132,20 @@ async fn run_daemon(config_path: PathBuf) -> Result<(), AppError> {
     acp.connect_and_initialize().await?;
 
     let engine = BotEngine::new(cfg, tg, acp, storage, guard, redactor);
+    engine.state.set_bot_username(me.username.clone()).await;
+    let _ipc_handle = agy_tg::ipc::start_ipc_server(
+        Arc::clone(&engine.state),
+        socket_path.clone(),
+        ipc_token.clone(),
+    )?;
+    engine
+        .state
+        .set_ipc_bridge(agy_tg::ipc::IpcBridgeConfig {
+            socket_path,
+            token: ipc_token,
+            binary_path,
+        })
+        .await;
     let _ev_handle = engine.start_event_loop(ev_rx);
     engine.run_polling().await
 }
@@ -172,18 +231,21 @@ fn run_render_test(
 ) -> Result<(), AppError> {
     let md = std::fs::read_to_string(&file)?;
     let mode = TableMode::from_str(&table_mode)?;
-    let rendered = render_markdown_to_telegram(
-        &md,
-        &RenderOptions {
-            table_mode: mode,
-            max_box_width: 48,
-            max_utf16: 3950,
-        },
-    );
+    let opts = RenderOptions {
+        table_mode: mode,
+        max_box_width: 48,
+        max_utf16: 3950,
+    };
+    let rendered = if mode.uses_rich_tables() {
+        agy_tg::markdown::rich::render_rich_markdown_to_chunks(&md, &opts)
+    } else {
+        render_markdown_to_telegram(&md, &opts)
+    };
     for (idx, chunk) in rendered.html_chunks.iter().enumerate() {
         println!(
-            "=== CHUNK {} ({} utf16 units) ===",
+            "=== CHUNK {} ({} chars / {} utf16) ===",
             idx + 1,
+            chunk.chars().count(),
             chunk.encode_utf16().count()
         );
         println!("{chunk}");

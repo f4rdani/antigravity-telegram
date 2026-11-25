@@ -147,6 +147,7 @@ impl AcpClient {
         cwd: &Path,
         extra_dirs: &[PathBuf],
         system_prompt_append: &str,
+        mcp_servers: Vec<Value>,
     ) -> Result<NewSessionResult, AppError> {
         self.ensure_connected().await?;
         let meta = if system_prompt_append.trim().is_empty() {
@@ -162,7 +163,7 @@ impl AcpClient {
         };
         let params = NewSessionParams {
             cwd: cwd.to_string_lossy().into_owned(),
-            mcp_servers: Vec::new(),
+            mcp_servers,
             additional_directories: extra_dirs
                 .iter()
                 .map(|p| p.to_string_lossy().into_owned())
@@ -183,12 +184,13 @@ impl AcpClient {
         &self,
         session_id: &str,
         cwd: &Path,
+        mcp_servers: Vec<Value>,
     ) -> Result<NewSessionResult, AppError> {
         self.ensure_connected().await?;
         let params = ResumeSessionParams {
             session_id: session_id.to_owned(),
             cwd: cwd.to_string_lossy().into_owned(),
-            mcp_servers: Vec::new(),
+            mcp_servers,
         };
         match self
             .call("session/resume", params.clone(), Duration::from_secs(20))

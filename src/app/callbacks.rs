@@ -1,15 +1,17 @@
 use crate::acp::protocol::ContentBlock;
 use crate::app::auth_flow::{
-    ensure_session_for_binding, load_binding, register_new_session_meta, start_google_login,
+    build_session_mcp_servers, ensure_session_for_binding, load_binding, register_new_session_meta,
+    start_google_login,
 };
 use crate::app::commands::render_resume_keyboard;
 use crate::app::state::{EngineState, QueuedPrompt};
 use crate::config::PermissionPolicy;
 use crate::error::AppError;
 use crate::markdown::escape_html;
+use crate::markdown::rich::normalize_html_to_rich_html;
 use crate::storage::BindingRecord;
 use crate::telegram::api::TelegramApi;
-use crate::telegram::types::{CallbackQuery, EditMessageTextParams, LinkPreviewOptions, Message};
+use crate::telegram::types::{CallbackQuery, EditRichMessageParams, InputRichMessage, Message};
 use std::path::Path;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -121,17 +123,23 @@ pub async fn handle_callback_query<T: TelegramApi>(
                 .tg
                 .answer_callback_query(&cb.id, Some("Turn already finished."), false)
                 .await;
-            if let Some(txt) = msg.text.as_deref()
-                && (txt.contains("Thinking") || txt.contains("Streaming"))
-            {
+            let is_pending_preview = msg
+                .text
+                .as_deref()
+                .is_some_and(|t| t.contains("Thinking") || t.contains("Streaming"))
+                || msg
+                    .rich_message
+                    .as_ref()
+                    .and_then(|v| v.get("html"))
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|h| h.contains("Thinking") || h.contains("Streaming"));
+            if is_pending_preview {
                 let _ = state
                     .tg
-                    .edit_message_text(EditMessageTextParams {
+                    .edit_rich_message(EditRichMessageParams {
                         chat_id,
                         message_id: msg.message_id,
-                        text: "⏹ <b>Turn ended.</b>".to_owned(),
-                        parse_mode: Some("HTML".to_owned()),
-                        link_preview_options: Some(LinkPreviewOptions { is_disabled: true }),
+                        rich_message: InputRichMessage::from_html("<p>⏹ <b>Turn ended.</b></p>"),
                         reply_markup: None,
                     })
                     .await;
@@ -156,12 +164,10 @@ pub async fn handle_callback_query<T: TelegramApi>(
         let (text, markup) = render_resume_keyboard(&list.sessions, page);
         let _ = state
             .tg
-            .edit_message_text(EditMessageTextParams {
+            .edit_rich_message(EditRichMessageParams {
                 chat_id,
                 message_id: msg.message_id,
-                text,
-                parse_mode: Some("HTML".to_owned()),
-                link_preview_options: Some(LinkPreviewOptions { is_disabled: true }),
+                rich_message: InputRichMessage::from_html(normalize_html_to_rich_html(&text)),
                 reply_markup: Some(markup),
             })
             .await;
@@ -171,19 +177,21 @@ pub async fn handle_callback_query<T: TelegramApi>(
 
     if let Some(sid) = data.strip_prefix("cb:resume:") {
         let mut binding = load_binding(state, chat_id, thread_key).await?;
+        let mcp_servers = build_session_mcp_servers(state, &binding).await;
         let res = state
             .acp
-            .resume_session(sid, Path::new(&binding.cwd))
+            .resume_session(sid, Path::new(&binding.cwd), mcp_servers)
             .await?;
         register_new_session_meta(state, &mut binding, res).await?;
         let _ = state
             .tg
-            .edit_message_text(EditMessageTextParams {
+            .edit_rich_message(EditRichMessageParams {
                 chat_id,
                 message_id: msg.message_id,
-                text: format!("✅ Resumed session <code>{}</code>", escape_html(sid)),
-                parse_mode: Some("HTML".to_owned()),
-                link_preview_options: Some(LinkPreviewOptions { is_disabled: true }),
+                rich_message: InputRichMessage::from_html(format!(
+                    "<p>✅ Resumed session <code>{}</code></p>",
+                    escape_html(sid)
+                )),
                 reply_markup: None,
             })
             .await;
@@ -294,15 +302,13 @@ pub async fn handle_callback_query<T: TelegramApi>(
         apply_permission_policy(state, &mut binding, policy, user_id).await?;
         let _ = state
             .tg
-            .edit_message_text(EditMessageTextParams {
+            .edit_rich_message(EditRichMessageParams {
                 chat_id,
                 message_id: msg.message_id,
-                text: format!(
-                    "✅ Permission policy updated to <code>{}</code>",
+                rich_message: InputRichMessage::from_html(format!(
+                    "<p>✅ Permission policy updated to <code>{}</code></p>",
                     policy.as_str()
-                ),
-                parse_mode: Some("HTML".to_owned()),
-                link_preview_options: Some(LinkPreviewOptions { is_disabled: true }),
+                )),
                 reply_markup: None,
             })
             .await;
@@ -345,16 +351,14 @@ async fn handle_config_callback<T: TelegramApi>(
     }
     let _ = state
         .tg
-        .edit_message_text(EditMessageTextParams {
+        .edit_rich_message(EditRichMessageParams {
             chat_id,
             message_id: msg.message_id,
-            text: format!(
-                "✅ Updated <code>{}</code> → <code>{}</code>",
+            rich_message: InputRichMessage::from_html(format!(
+                "<p>✅ Updated <code>{}</code> → <code>{}</code></p>",
                 escape_html(config_id),
                 escape_html(val)
-            ),
-            parse_mode: Some("HTML".to_owned()),
-            link_preview_options: Some(LinkPreviewOptions { is_disabled: true }),
+            )),
             reply_markup: None,
         })
         .await;

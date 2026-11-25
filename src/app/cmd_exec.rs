@@ -436,7 +436,7 @@ pub async fn handle_bridge_command<T: TelegramApi>(
                     thread_id,
                     Some(msg.message_id),
                     &format!(
-                        "📊 Current table mode: <code>{}</code>\nUsage: <code>/table [auto|box|cards|image]</code>",
+                        "📊 Current table mode: <code>{}</code>\nUsage: <code>/table [rich|auto|box|cards|image]</code>",
                         binding.table_mode.as_str()
                     ),
                     None,
@@ -570,6 +570,167 @@ pub async fn handle_bridge_command<T: TelegramApi>(
             }
             Ok(CommandDispatch::Handled)
         }
+        "project" | "topic" => {
+            if args.is_empty() {
+                send_html(
+                    state,
+                    chat_id,
+                    thread_id,
+                    Some(msg.message_id),
+                    "Usage: <code>/project &lt;name_or_path&gt; [path]</code>",
+                    None,
+                )
+                .await?;
+                return Ok(CommandDispatch::Handled);
+            }
+            let (raw_name, target_cwd) = resolve_project_target(
+                &state.config.agy.default_cwd,
+                Path::new(&binding.cwd),
+                args,
+            );
+            let topic_name: String = raw_name.trim().chars().take(128).collect();
+            if topic_name.is_empty() {
+                return Err(AppError::Config("topic name cannot be empty".to_owned()));
+            }
+            let created = state
+                .tg
+                .create_forum_topic(chat_id, &topic_name, None, None)
+                .await?;
+            let mut topic_binding = load_binding(state, chat_id, created.message_thread_id).await?;
+            topic_binding.cwd = target_cwd.clone();
+            topic_binding.session_id = None;
+            topic_binding.topic_name = Some(topic_name.clone());
+            topic_binding.topic_name_implicit = false;
+            state.storage.save_binding(&topic_binding)?;
+            let _ = state.storage.record_audit(
+                user_id,
+                chat_id,
+                "project_topic_create",
+                &format!(
+                    "thread={} name={} cwd={target_cwd}",
+                    created.message_thread_id, topic_name
+                ),
+            );
+            let _ = send_html(
+                state,
+                chat_id,
+                Some(created.message_thread_id),
+                None,
+                &format!(
+                    "<h3>📁 Project: {}</h3><p><b>CWD:</b> <code>{}</code><br/><i>Isolated agy session ready in this topic.</i></p>",
+                    escape_html(&topic_name),
+                    escape_html(&target_cwd)
+                ),
+                None,
+            )
+            .await;
+            let _bot_user = state.bot_username.lock().await.clone();
+            send_html(
+                state,
+                chat_id,
+                thread_id,
+                Some(msg.message_id),
+                &format!(
+                    "<p>✅ Created project topic <b>{}</b> (id <code>{}</code>)<br/><b>CWD:</b> <code>{}</code></p>",
+                    escape_html(&topic_name),
+                    created.message_thread_id,
+                    escape_html(&target_cwd)
+                ),
+                None,
+            )
+            .await?;
+            Ok(CommandDispatch::Handled)
+        }
+        "rename" => {
+            let Some(tid) = thread_id else {
+                send_html(
+                    state,
+                    chat_id,
+                    thread_id,
+                    Some(msg.message_id),
+                    "ℹ️ Run <code>/rename &lt;name&gt;</code> inside a project topic.",
+                    None,
+                )
+                .await?;
+                return Ok(CommandDispatch::Handled);
+            };
+            let new_name: String = args.trim().chars().take(128).collect();
+            if new_name.is_empty() {
+                send_html(
+                    state,
+                    chat_id,
+                    thread_id,
+                    Some(msg.message_id),
+                    "Usage: <code>/rename &lt;name&gt;</code>",
+                    None,
+                )
+                .await?;
+                return Ok(CommandDispatch::Handled);
+            }
+            state
+                .tg
+                .edit_forum_topic(chat_id, tid, Some(&new_name), None)
+                .await?;
+            binding.topic_name = Some(new_name.clone());
+            binding.topic_name_implicit = false;
+            state.storage.save_binding(&binding)?;
+            send_html(
+                state,
+                chat_id,
+                thread_id,
+                Some(msg.message_id),
+                &format!("✅ Topic renamed to <b>{}</b>", escape_html(&new_name)),
+                None,
+            )
+            .await?;
+            Ok(CommandDispatch::Handled)
+        }
+        "deltopic" => {
+            let Some(tid) = thread_id else {
+                send_html(
+                    state,
+                    chat_id,
+                    thread_id,
+                    Some(msg.message_id),
+                    "ℹ️ Run <code>/deltopic</code> inside a project topic to delete it.",
+                    None,
+                )
+                .await?;
+                return Ok(CommandDispatch::Handled);
+            };
+            if let Some(turn) = state
+                .active_turns
+                .lock()
+                .await
+                .get(&(chat_id, thread_key))
+                .cloned()
+            {
+                turn.cancel_requested.store(true, Ordering::SeqCst);
+                let _ = state.acp.cancel(&turn.session_id).await;
+                state
+                    .permissions
+                    .cancel_for_session(state.tg.as_ref(), &state.acp, &turn.session_id)
+                    .await;
+            }
+            if let Some(sid) = binding.session_id.take() {
+                let _ = state.acp.close_session(&sid).await;
+                state.sessions.lock().await.remove(&sid);
+            }
+            state
+                .binding_sessions
+                .lock()
+                .await
+                .remove(&(chat_id, thread_key));
+            state.storage.delete_binding(chat_id, thread_key)?;
+            let _ = state.storage.record_audit(
+                user_id,
+                chat_id,
+                "project_topic_delete",
+                &format!("thread={tid}"),
+            );
+            state.tg.delete_forum_topic(chat_id, tid).await?;
+            Ok(CommandDispatch::Handled)
+        }
         "file" => {
             if args.is_empty() {
                 send_html(
@@ -577,39 +738,30 @@ pub async fn handle_bridge_command<T: TelegramApi>(
                     chat_id,
                     thread_id,
                     Some(msg.message_id),
-                    "Usage: <code>/file &lt;path&gt;</code>",
+                    "Usage: <code>/file [--photo|--video|--audio|--voice|--animation|--doc] &lt;path&gt;</code>",
                     None,
                 )
                 .await?;
                 return Ok(CommandDispatch::Handled);
             }
-            let path = resolve_export_path(Path::new(&binding.cwd), args)?;
-            let meta = tokio::fs::metadata(&path).await?;
-            if meta.len() > 49 * 1024 * 1024 {
-                return Err(AppError::Security(
-                    "file exceeds Telegram 50 MB limit".to_owned(),
-                ));
+            let (kind, path_arg) = parse_file_cmd_args(args);
+            if path_arg.is_empty() {
+                return Err(AppError::Config("missing file path after flag".to_owned()));
             }
-            let bytes = tokio::fs::read(&path).await?;
-            let fname = path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("file.bin")
-                .to_owned();
-            state
-                .tg
-                .send_document(
-                    chat_id,
-                    thread_id,
-                    Some(msg.message_id),
-                    &fname,
-                    bytes,
-                    Some(&format!(
-                        "<code>{}</code>",
-                        escape_html(&path.to_string_lossy())
-                    )),
-                )
-                .await?;
+            let path = resolve_export_path(Path::new(&binding.cwd), path_arg)?;
+            let cap = format!("<code>{}</code>", escape_html(&path.to_string_lossy()));
+            crate::ipc::deliver_file_to_telegram(
+                &*state.tg,
+                chat_id,
+                thread_id,
+                Some(msg.message_id),
+                &path,
+                kind,
+                Some(cap),
+                false,
+                state.config.storage.max_send_file_mb,
+            )
+            .await?;
             Ok(CommandDispatch::Handled)
         }
         "shell" => {
@@ -777,4 +929,53 @@ fn resolve_dir_path(base: &Path, input: &str) -> Result<std::path::PathBuf, AppE
         )));
     }
     Ok(canon)
+}
+
+fn parse_file_cmd_args(raw: &str) -> (crate::telegram::types::MediaKind, &str) {
+    let trimmed = raw.trim();
+    if let Some((first, rest)) = trimmed.split_once(char::is_whitespace)
+        && first.starts_with("--")
+    {
+        let kind = crate::telegram::types::MediaKind::from_str_lossy(first.trim_start_matches('-'));
+        return (kind, rest.trim());
+    }
+    (crate::telegram::types::MediaKind::Auto, trimmed)
+}
+
+fn resolve_project_target(default_cwd: &Path, current_cwd: &Path, args: &str) -> (String, String) {
+    let trimmed = args.trim();
+    if let Some((first, second)) = trimmed.split_once(char::is_whitespace) {
+        let cand_path = second.trim();
+        if let Ok(resolved) = resolve_dir_path(current_cwd, cand_path)
+            .or_else(|_| resolve_dir_path(default_cwd, cand_path))
+        {
+            return (
+                first.trim().to_owned(),
+                resolved.to_string_lossy().into_owned(),
+            );
+        }
+    }
+    if let Ok(resolved) =
+        resolve_dir_path(current_cwd, trimmed).or_else(|_| resolve_dir_path(default_cwd, trimmed))
+    {
+        let name = resolved
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(trimmed)
+            .to_owned();
+        return (name, resolved.to_string_lossy().into_owned());
+    }
+    if !trimmed.contains('/') && !trimmed.contains('\\') && !trimmed.starts_with('.') {
+        let sub = default_cwd.join(trimmed);
+        if let Ok(canon) = std::fs::canonicalize(&sub)
+            && canon.is_dir()
+        {
+            return (trimmed.to_owned(), canon.to_string_lossy().into_owned());
+        }
+    }
+    (
+        trimmed.to_owned(),
+        current_cwd.to_string_lossy().into_owned(),
+    )
 }

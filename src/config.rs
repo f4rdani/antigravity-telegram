@@ -88,6 +88,7 @@ impl FromStr for Verbosity {
 pub enum TableMode {
     #[default]
     Auto,
+    Rich,
     Box,
     Cards,
     Image,
@@ -97,10 +98,15 @@ impl TableMode {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Auto => "auto",
+            Self::Rich => "rich",
             Self::Box => "box",
             Self::Cards => "cards",
             Self::Image => "image",
         }
+    }
+
+    pub fn uses_rich_tables(self) -> bool {
+        matches!(self, Self::Auto | Self::Rich)
     }
 }
 
@@ -118,6 +124,7 @@ impl FromStr for TableMode {
             "auto" => Ok(Self::Auto),
             "box" => Ok(Self::Box),
             "cards" | "card" => Ok(Self::Cards),
+            "rich" | "native" => Ok(Self::Rich),
             "image" | "png" => Ok(Self::Image),
             other => Err(AppError::Config(format!("invalid table mode: {other}"))),
         }
@@ -134,6 +141,9 @@ pub struct TelegramConfig {
     pub group_edit_interval_ms: u64,
     pub media_group_debounce_ms: u64,
     pub text_burst_debounce_ms: u64,
+    pub enable_private_topics: bool,
+    pub allow_user_create_topics: bool,
+    pub enable_topic_sidebar: bool,
     pub api_base_url: String,
     #[serde(skip)]
     pub bot_token: Option<SecretString>,
@@ -149,6 +159,9 @@ impl Default for TelegramConfig {
             group_edit_interval_ms: 3000,
             media_group_debounce_ms: 850,
             text_burst_debounce_ms: 500,
+            enable_private_topics: true,
+            allow_user_create_topics: true,
+            enable_topic_sidebar: true,
             api_base_url: "https://api.telegram.org".to_owned(),
             bot_token: None,
         }
@@ -180,7 +193,7 @@ impl Default for AgyConfig {
             process_per_session: false,
             permission_timeout_secs: 300,
             acp_log_file: PathBuf::from("/data/state/agy-tg/acp.log"),
-            system_prompt_append: "Responses are rendered in Telegram HTML. Use concise GFM Markdown, code fences with language tags, and clean tables.".to_owned(),
+            system_prompt_append: "Responses are rendered as Telegram Rich Messages (native bordered/striped Markdown tables, headings, code blocks, checklists, math, and <details>). When the user asks to receive or download any file, image, video, audio, or artifact, call the telegram_send_file or telegram_send_media_group MCP tool directly instead of only printing local paths.".to_owned(),
         }
     }
 }
@@ -211,6 +224,7 @@ pub struct StorageConfig {
     pub db_path: PathBuf,
     pub upload_dir: String,
     pub max_upload_mb: u64,
+    pub max_send_file_mb: u64,
 }
 
 impl Default for StorageConfig {
@@ -219,6 +233,7 @@ impl Default for StorageConfig {
             db_path: PathBuf::from("/data/state/agy-tg/state.db"),
             upload_dir: ".agy-tg-uploads".to_owned(),
             max_upload_mb: 20,
+            max_send_file_mb: 49,
         }
     }
 }

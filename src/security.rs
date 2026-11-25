@@ -206,3 +206,81 @@ pub fn resolve_export_path(cwd: &Path, input: &str) -> Result<PathBuf, AppError>
     }
     Ok(canon)
 }
+
+pub fn resolve_agent_send_path(
+    cwd: &Path,
+    input: &str,
+    blocked_paths: &[PathBuf],
+) -> Result<PathBuf, AppError> {
+    if input.contains('\0') {
+        return Err(AppError::Security("null byte in path".to_owned()));
+    }
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::Security("empty file path".to_owned()));
+    }
+    let target = Path::new(trimmed);
+    let candidate = if target.is_absolute() {
+        target.to_path_buf()
+    } else {
+        cwd.join(target)
+    };
+    let canon = std::fs::canonicalize(&candidate).map_err(|e| {
+        AppError::Security(format!("cannot access file '{}': {e}", candidate.display()))
+    })?;
+    if !canon.is_file() {
+        return Err(AppError::Security(format!(
+            "not a regular file: {}",
+            canon.display()
+        )));
+    }
+
+    if let Some(fname) = canon.file_name().and_then(|s| s.to_str()) {
+        if fname == ".env" || fname.starts_with(".env.") {
+            return Err(AppError::Security(
+                "sending .env secret files is forbidden".to_owned(),
+            ));
+        }
+        if matches!(fname, "shadow" | "gshadow") && canon.starts_with("/etc") {
+            return Err(AppError::Security(
+                "sending system shadow files is forbidden".to_owned(),
+            ));
+        }
+    }
+
+    for comp in canon.components() {
+        if let Component::Normal(part) = comp
+            && let Some(pstr) = part.to_str()
+            && matches!(pstr, ".ssh" | ".gnupg")
+        {
+            return Err(AppError::Security(format!(
+                "sending files from {pstr} is forbidden"
+            )));
+        }
+    }
+
+    for fixed in [
+        Path::new("/data/config/agy-tg"),
+        Path::new("/proc"),
+        Path::new("/sys"),
+    ] {
+        let fixed_canon = std::fs::canonicalize(fixed).unwrap_or_else(|_| fixed.to_path_buf());
+        if canon.starts_with(&fixed_canon) {
+            return Err(AppError::Security(format!(
+                "sending files from '{}' is forbidden",
+                fixed.display()
+            )));
+        }
+    }
+
+    for blk in blocked_paths {
+        let blk_canon = std::fs::canonicalize(blk).unwrap_or_else(|_| blk.clone());
+        if canon == blk_canon || canon.starts_with(&blk_canon) {
+            return Err(AppError::Security(
+                "sending bridge internal config or database files is forbidden".to_owned(),
+            ));
+        }
+    }
+
+    Ok(canon)
+}

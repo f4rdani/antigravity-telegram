@@ -4,7 +4,6 @@ use agy_tg::config::{
     AgyConfig, AppConfig, PermissionPolicy, RenderingConfig, StorageConfig, TelegramConfig,
 };
 use agy_tg::error::AppError;
-use agy_tg::markdown::chunker::utf16_len;
 use agy_tg::security::{AccessGuard, SecretRedactor};
 use agy_tg::storage::Storage;
 use agy_tg::telegram::api::TelegramApi;
@@ -51,6 +50,44 @@ enum RecordedAction {
         filename: String,
         bytes: Vec<u8>,
     },
+    SendVideo {
+        chat_id: i64,
+        thread_id: Option<i64>,
+        filename: String,
+        bytes: Vec<u8>,
+    },
+    SendAudio {
+        chat_id: i64,
+        filename: String,
+    },
+    SendVoice {
+        chat_id: i64,
+        filename: String,
+    },
+    SendAnimation {
+        chat_id: i64,
+        filename: String,
+    },
+    SendMediaGroup {
+        chat_id: i64,
+        thread_id: Option<i64>,
+        filenames: Vec<String>,
+    },
+    CreateTopic {
+        chat_id: i64,
+        thread_id: i64,
+        name: String,
+    },
+    EditTopic {
+        chat_id: i64,
+        thread_id: i64,
+        name: Option<String>,
+    },
+    DeleteTopic {
+        chat_id: i64,
+        thread_id: i64,
+    },
+    SetMySettings(SetMySettingsParams),
     AnswerCallback {
         id: String,
         text: Option<String>,
@@ -62,7 +99,9 @@ struct MockTelegramApi {
     actions: Mutex<Vec<RecordedAction>>,
     files: Mutex<HashMap<String, (String, Vec<u8>)>>,
     next_id: AtomicI64,
+    next_topic_id: AtomicI64,
     panic_next_thinking: AtomicBool,
+    fail_next_photo_400: AtomicBool,
 }
 
 impl MockTelegramApi {
@@ -71,7 +110,9 @@ impl MockTelegramApi {
             actions: Mutex::new(Vec::new()),
             files: Mutex::new(HashMap::new()),
             next_id: AtomicI64::new(100),
+            next_topic_id: AtomicI64::new(900),
             panic_next_thinking: AtomicBool::new(false),
+            fail_next_photo_400: AtomicBool::new(false),
         }
     }
 
@@ -101,7 +142,18 @@ impl TelegramApi for MockTelegramApi {
             first_name: "AgyRemote".to_owned(),
             last_name: None,
             username: Some("agy_remote_bot".to_owned()),
+            has_topics_enabled: true,
+            allows_users_to_create_topics: true,
+            has_topic_sidebar: true,
         })
+    }
+
+    async fn set_my_settings(&self, params: SetMySettingsParams) -> Result<(), AppError> {
+        self.actions
+            .lock()
+            .await
+            .push(RecordedAction::SetMySettings(params));
+        Ok(())
     }
 
     async fn get_updates(
@@ -120,10 +172,14 @@ impl TelegramApi for MockTelegramApi {
         Ok(())
     }
 
-    async fn send_message(&self, params: SendMessageParams) -> Result<Message, AppError> {
-        if params.text.contains("Thinking")
-            && self.panic_next_thinking.swap(false, Ordering::SeqCst)
-        {
+    async fn send_rich_message(&self, params: SendRichMessageParams) -> Result<Message, AppError> {
+        let html = params
+            .rich_message
+            .html
+            .clone()
+            .or(params.rich_message.markdown.clone())
+            .unwrap_or_default();
+        if html.contains("Thinking") && self.panic_next_thinking.swap(false, Ordering::SeqCst) {
             panic!("simulated placeholder panic");
         }
         let mid = self.next_id.fetch_add(1, Ordering::SeqCst);
@@ -131,7 +187,7 @@ impl TelegramApi for MockTelegramApi {
             chat_id: params.chat_id,
             thread_id: params.message_thread_id,
             message_id: mid,
-            text: params.text.clone(),
+            text: html.clone(),
             markup: params.reply_markup.clone(),
         });
         Ok(Message {
@@ -142,19 +198,26 @@ impl TelegramApi for MockTelegramApi {
                 kind: "private".to_owned(),
                 ..Default::default()
             },
-            text: Some(params.text),
+            rich_message: Some(serde_json::json!({ "html": html })),
+            text: Some(html),
             ..Default::default()
         })
     }
 
-    async fn edit_message_text(
+    async fn edit_rich_message(
         &self,
-        params: EditMessageTextParams,
+        params: EditRichMessageParams,
     ) -> Result<Option<Message>, AppError> {
+        let html = params
+            .rich_message
+            .html
+            .clone()
+            .or(params.rich_message.markdown.clone())
+            .unwrap_or_default();
         self.actions.lock().await.push(RecordedAction::EditMessage {
             chat_id: params.chat_id,
             message_id: params.message_id,
-            text: params.text.clone(),
+            text: html.clone(),
             markup: params.reply_markup.clone(),
         });
         Ok(Some(Message {
@@ -164,7 +227,8 @@ impl TelegramApi for MockTelegramApi {
                 kind: "private".to_owned(),
                 ..Default::default()
             },
-            text: Some(params.text),
+            rich_message: Some(serde_json::json!({ "html": html })),
+            text: Some(html),
             ..Default::default()
         }))
     }
@@ -177,6 +241,55 @@ impl TelegramApi for MockTelegramApi {
                 chat_id,
                 message_id,
             });
+        Ok(())
+    }
+
+    async fn create_forum_topic(
+        &self,
+        chat_id: i64,
+        name: &str,
+        icon_color: Option<i64>,
+        icon_custom_emoji_id: Option<&str>,
+    ) -> Result<ForumTopic, AppError> {
+        let tid = self.next_topic_id.fetch_add(1, Ordering::SeqCst);
+        self.actions.lock().await.push(RecordedAction::CreateTopic {
+            chat_id,
+            thread_id: tid,
+            name: name.to_owned(),
+        });
+        Ok(ForumTopic {
+            message_thread_id: tid,
+            name: name.to_owned(),
+            icon_color,
+            icon_custom_emoji_id: icon_custom_emoji_id.map(ToOwned::to_owned),
+            is_name_implicit: Some(false),
+        })
+    }
+
+    async fn edit_forum_topic(
+        &self,
+        chat_id: i64,
+        message_thread_id: i64,
+        name: Option<&str>,
+        _icon_custom_emoji_id: Option<&str>,
+    ) -> Result<(), AppError> {
+        self.actions.lock().await.push(RecordedAction::EditTopic {
+            chat_id,
+            thread_id: message_thread_id,
+            name: name.map(ToOwned::to_owned),
+        });
+        Ok(())
+    }
+
+    async fn delete_forum_topic(
+        &self,
+        chat_id: i64,
+        message_thread_id: i64,
+    ) -> Result<(), AppError> {
+        self.actions.lock().await.push(RecordedAction::DeleteTopic {
+            chat_id,
+            thread_id: message_thread_id,
+        });
         Ok(())
     }
 
@@ -215,6 +328,13 @@ impl TelegramApi for MockTelegramApi {
         caption: Option<&str>,
         _markup: Option<&InlineKeyboardMarkup>,
     ) -> Result<Message, AppError> {
+        if self.fail_next_photo_400.swap(false, Ordering::SeqCst) {
+            return Err(AppError::TelegramApi {
+                status: 400,
+                description: "Bad Request: PHOTO_INVALID_DIMENSIONS".to_owned(),
+                retry_after: None,
+            });
+        }
         let mid = self.next_id.fetch_add(1, Ordering::SeqCst);
         self.actions.lock().await.push(RecordedAction::SendPhoto {
             chat_id,
@@ -260,6 +380,111 @@ impl TelegramApi for MockTelegramApi {
             },
             ..Default::default()
         })
+    }
+
+    async fn send_video(&self, req: SendFileRequest) -> Result<Message, AppError> {
+        let mid = self.next_id.fetch_add(1, Ordering::SeqCst);
+        self.actions.lock().await.push(RecordedAction::SendVideo {
+            chat_id: req.chat_id,
+            thread_id: req.thread_id,
+            filename: req.filename,
+            bytes: req.bytes,
+        });
+        Ok(Message {
+            message_id: mid,
+            message_thread_id: req.thread_id,
+            chat: Chat {
+                id: req.chat_id,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+    }
+
+    async fn send_audio(&self, req: SendFileRequest) -> Result<Message, AppError> {
+        let mid = self.next_id.fetch_add(1, Ordering::SeqCst);
+        self.actions.lock().await.push(RecordedAction::SendAudio {
+            chat_id: req.chat_id,
+            filename: req.filename,
+        });
+        Ok(Message {
+            message_id: mid,
+            message_thread_id: req.thread_id,
+            chat: Chat {
+                id: req.chat_id,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+    }
+
+    async fn send_voice(&self, req: SendFileRequest) -> Result<Message, AppError> {
+        let mid = self.next_id.fetch_add(1, Ordering::SeqCst);
+        self.actions.lock().await.push(RecordedAction::SendVoice {
+            chat_id: req.chat_id,
+            filename: req.filename,
+        });
+        Ok(Message {
+            message_id: mid,
+            message_thread_id: req.thread_id,
+            chat: Chat {
+                id: req.chat_id,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+    }
+
+    async fn send_animation(&self, req: SendFileRequest) -> Result<Message, AppError> {
+        let mid = self.next_id.fetch_add(1, Ordering::SeqCst);
+        self.actions
+            .lock()
+            .await
+            .push(RecordedAction::SendAnimation {
+                chat_id: req.chat_id,
+                filename: req.filename,
+            });
+        Ok(Message {
+            message_id: mid,
+            message_thread_id: req.thread_id,
+            chat: Chat {
+                id: req.chat_id,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+    }
+
+    async fn send_media_group(
+        &self,
+        chat_id: i64,
+        thread_id: Option<i64>,
+        _reply_to: Option<i64>,
+        items: Vec<MediaGroupItem>,
+    ) -> Result<Vec<Message>, AppError> {
+        let filenames = items.iter().map(|i| i.filename.clone()).collect();
+        self.actions
+            .lock()
+            .await
+            .push(RecordedAction::SendMediaGroup {
+                chat_id,
+                thread_id,
+                filenames,
+            });
+        let mut out = Vec::with_capacity(items.len());
+        for _ in items {
+            let mid = self.next_id.fetch_add(1, Ordering::SeqCst);
+            out.push(Message {
+                message_id: mid,
+                message_thread_id: thread_id,
+                chat: Chat {
+                    id: chat_id,
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+        }
+        Ok(out)
     }
 
     async fn get_file(&self, file_id: &str) -> Result<TelegramFile, AppError> {
@@ -535,6 +760,7 @@ for line in sys.stdin:
             db_path,
             upload_dir: ".agy-tg-uploads".to_owned(),
             max_upload_mb: 10,
+            ..Default::default()
         },
     };
 
@@ -1010,7 +1236,7 @@ async fn e2e_scenario_5_rich_markdown_tables_png_and_chunking() {
         match a {
             RecordedAction::SendMessage { text, markup, .. }
             | RecordedAction::EditMessage { text, markup, .. } => {
-                assert!(utf16_len(text) <= 4096);
+                assert!(text.chars().count() <= 32_768);
                 all_texts.push(text.clone());
                 if let Some(mk) = markup {
                     for b in mk.inline_keyboard.iter().flatten() {
@@ -1026,15 +1252,57 @@ async fn e2e_scenario_5_rich_markdown_tables_png_and_chunking() {
         }
     }
     let combined = all_texts.join("\n");
-    assert!(combined.contains("<pre>┌"));
-    assert!(combined.contains("<blockquote><b>1. <code>gw</code></b>"));
+    assert!(combined.contains("<table bordered striped>"));
+    assert!(combined.contains("<table bordered striped compact>"));
     assert!(combined.contains("language-rust"));
     assert!(combined.contains("<blockquote expandable>💭 <b>Thinking</b>"));
+    assert!(combined.contains("<footer>"));
+    assert!(table_btn_cb.is_none());
 
-    let tbl_cb = table_btn_cb.expect("table png callback button");
     env.tg.clear_actions().await;
     env.engine
-        .handle_update(cb_upd(2, 111, 500, None, 100, &tbl_cb))
+        .handle_update(Update {
+            update_id: 2,
+            message: Some(user_msg(2, 500, 111, None, "/table box")),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    env.engine
+        .handle_update(Update {
+            update_id: 3,
+            message: Some(user_msg(3, 500, 111, None, "rich_table")),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    env.engine.wait_until_idle(500, 0).await;
+
+    let box_acts = env.tg.snapshot_actions().await;
+    let mut box_texts = Vec::new();
+    let mut box_tbl_cb = None;
+    for a in &box_acts {
+        if let RecordedAction::SendMessage { text, markup, .. }
+        | RecordedAction::EditMessage { text, markup, .. } = a
+        {
+            box_texts.push(text.clone());
+            if let Some(mk) = markup {
+                for b in mk.inline_keyboard.iter().flatten() {
+                    if let Some(cd) = &b.callback_data
+                        && cd.starts_with("cb:tbl:")
+                    {
+                        box_tbl_cb = Some(cd.clone());
+                    }
+                }
+            }
+        }
+    }
+    let box_combined = box_texts.join("\n");
+    assert!(box_combined.contains("<pre>┌"));
+    let tbl_cb = box_tbl_cb.expect("table png callback button in box mode");
+    env.tg.clear_actions().await;
+    env.engine
+        .handle_update(cb_upd(4, 111, 500, None, 100, &tbl_cb))
         .await
         .unwrap();
 
@@ -1660,7 +1928,13 @@ impl TelegramApi for RateLimitedPreviewApi {
             first_name: "RateMock".to_owned(),
             last_name: None,
             username: Some("rate_mock_bot".to_owned()),
+            has_topics_enabled: true,
+            allows_users_to_create_topics: true,
+            has_topic_sidebar: true,
         })
+    }
+    async fn set_my_settings(&self, _params: SetMySettingsParams) -> Result<(), AppError> {
+        Ok(())
     }
     async fn get_updates(
         &self,
@@ -1672,7 +1946,8 @@ impl TelegramApi for RateLimitedPreviewApi {
     async fn set_my_commands(&self, _commands: &[BotCommand]) -> Result<(), AppError> {
         Ok(())
     }
-    async fn send_message(&self, params: SendMessageParams) -> Result<Message, AppError> {
+    async fn send_rich_message(&self, params: SendRichMessageParams) -> Result<Message, AppError> {
+        let html = params.rich_message.html.unwrap_or_default();
         Ok(Message {
             message_id: 10,
             chat: Chat {
@@ -1680,19 +1955,19 @@ impl TelegramApi for RateLimitedPreviewApi {
                 kind: "private".to_owned(),
                 ..Default::default()
             },
-            text: Some(params.text),
+            text: Some(html),
             ..Default::default()
         })
     }
-    async fn edit_message_text(
+    async fn edit_rich_message(
         &self,
-        _params: EditMessageTextParams,
+        _params: EditRichMessageParams,
     ) -> Result<Option<Message>, AppError> {
         Ok(None)
     }
-    async fn edit_message_preview(
+    async fn edit_rich_message_preview(
         &self,
-        _params: EditMessageTextParams,
+        _params: EditRichMessageParams,
     ) -> Result<Option<Message>, AppError> {
         self.preview_calls.fetch_add(1, Ordering::SeqCst);
         Err(AppError::TelegramApi {
@@ -1703,6 +1978,31 @@ impl TelegramApi for RateLimitedPreviewApi {
     }
     async fn delete_message(&self, _chat_id: i64, _message_id: i64) -> Result<(), AppError> {
         Ok(())
+    }
+    async fn create_forum_topic(
+        &self,
+        _chat_id: i64,
+        _name: &str,
+        _icon_color: Option<i64>,
+        _icon_custom_emoji_id: Option<&str>,
+    ) -> Result<ForumTopic, AppError> {
+        unreachable!()
+    }
+    async fn edit_forum_topic(
+        &self,
+        _chat_id: i64,
+        _message_thread_id: i64,
+        _name: Option<&str>,
+        _icon_custom_emoji_id: Option<&str>,
+    ) -> Result<(), AppError> {
+        unreachable!()
+    }
+    async fn delete_forum_topic(
+        &self,
+        _chat_id: i64,
+        _message_thread_id: i64,
+    ) -> Result<(), AppError> {
+        unreachable!()
     }
     async fn send_chat_action(
         &self,
@@ -1741,6 +2041,27 @@ impl TelegramApi for RateLimitedPreviewApi {
         _bytes: Vec<u8>,
         _caption: Option<&str>,
     ) -> Result<Message, AppError> {
+        unreachable!()
+    }
+    async fn send_video(&self, _req: SendFileRequest) -> Result<Message, AppError> {
+        unreachable!()
+    }
+    async fn send_audio(&self, _req: SendFileRequest) -> Result<Message, AppError> {
+        unreachable!()
+    }
+    async fn send_voice(&self, _req: SendFileRequest) -> Result<Message, AppError> {
+        unreachable!()
+    }
+    async fn send_animation(&self, _req: SendFileRequest) -> Result<Message, AppError> {
+        unreachable!()
+    }
+    async fn send_media_group(
+        &self,
+        _chat_id: i64,
+        _thread_id: Option<i64>,
+        _reply_to: Option<i64>,
+        _items: Vec<MediaGroupItem>,
+    ) -> Result<Vec<Message>, AppError> {
         unreachable!()
     }
     async fn get_file(&self, _file_id: &str) -> Result<TelegramFile, AppError> {
@@ -1891,6 +2212,7 @@ async fn e2e_regression_worker_panic_recovery_and_stale_stop_button() {
                     first_name: "U".to_owned(),
                     last_name: None,
                     username: None,
+                    ..Default::default()
                 },
                 message: Some(Box::new(Message {
                     message_id: 42,
@@ -1919,5 +2241,368 @@ async fn e2e_regression_worker_panic_recovery_and_stale_stop_button() {
         } if text.contains("Turn ended")
     )));
 
+    env.acp.shutdown().await;
+}
+
+#[tokio::test]
+async fn e2e_private_topic_lifecycle_and_implicit_rename() {
+    let env = setup_test_env("topic_lifecycle", true, true).await;
+    let proj_dir = env.dir.join("backend-api");
+    fs::create_dir_all(&proj_dir).unwrap();
+
+    env.engine
+        .handle_update(Update {
+            update_id: 1,
+            message: Some(user_msg(1, 500, 111, None, "/project backend-api")),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let acts = env.tg.snapshot_actions().await;
+    let created_tid = acts
+        .iter()
+        .find_map(|a| match a {
+            RecordedAction::CreateTopic {
+                chat_id: 500,
+                thread_id,
+                name,
+            } if name == "backend-api" => Some(*thread_id),
+            _ => None,
+        })
+        .expect("created backend-api topic");
+
+    assert!(acts.iter().any(|a| matches!(
+        a,
+        RecordedAction::SendMessage {
+            chat_id: 500,
+            thread_id: Some(tid),
+            text,
+            ..
+        } if *tid == created_tid && text.contains("Project: backend-api")
+    )));
+    let b = env
+        .engine
+        .state
+        .storage
+        .get_or_init_binding(
+            500,
+            created_tid,
+            &env.dir.to_string_lossy(),
+            &[],
+            agy_tg::config::Verbosity::Medium,
+            agy_tg::config::TableMode::Auto,
+            PermissionPolicy::Auto,
+        )
+        .unwrap();
+    assert_eq!(
+        b.cwd,
+        fs::canonicalize(&proj_dir).unwrap().to_string_lossy()
+    );
+    assert_eq!(b.topic_name.as_deref(), Some("backend-api"));
+    assert!(!b.topic_name_implicit);
+
+    let prompts_before = fs::read_to_string(&env.prompts_log)
+        .unwrap_or_default()
+        .lines()
+        .count();
+
+    env.tg.clear_actions().await;
+    let mut service_msg = user_msg(10, 500, 111, Some(777), "");
+    service_msg.is_topic_message = Some(true);
+    service_msg.forum_topic_created = Some(ForumTopicCreated {
+        name: "Topic".to_owned(),
+        icon_color: None,
+        icon_custom_emoji_id: None,
+        is_name_implicit: Some(true),
+    });
+    env.engine
+        .handle_update(Update {
+            update_id: 2,
+            message: Some(service_msg),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    env.engine.wait_until_idle(500, 777).await;
+
+    let prompts_after = fs::read_to_string(&env.prompts_log)
+        .unwrap_or_default()
+        .lines()
+        .count();
+    assert_eq!(prompts_before, prompts_after);
+
+    let implicit_binding = env
+        .engine
+        .state
+        .storage
+        .get_or_init_binding(
+            500,
+            777,
+            &env.dir.to_string_lossy(),
+            &[],
+            agy_tg::config::Verbosity::Medium,
+            agy_tg::config::TableMode::Auto,
+            PermissionPolicy::Auto,
+        )
+        .unwrap();
+    assert!(implicit_binding.topic_name_implicit);
+
+    env.tg.clear_actions().await;
+    env.engine
+        .handle_update(Update {
+            update_id: 3,
+            message: Some(user_msg(
+                11,
+                500,
+                111,
+                Some(777),
+                "fix login page race condition",
+            )),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    env.engine.wait_until_idle(500, 777).await;
+
+    let rename_acts = env.tg.snapshot_actions().await;
+    assert!(rename_acts.iter().any(|a| matches!(
+        a,
+        RecordedAction::EditTopic {
+            chat_id: 500,
+            thread_id: 777,
+            name: Some(n),
+        } if n == "fix login page race condition"
+    )));
+
+    env.tg.clear_actions().await;
+    env.engine
+        .handle_update(Update {
+            update_id: 4,
+            message: Some(user_msg(12, 500, 111, Some(777), "/rename web-ui")),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    env.engine
+        .handle_update(Update {
+            update_id: 5,
+            message: Some(user_msg(13, 500, 111, Some(777), "/deltopic")),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let topic_ops = env.tg.snapshot_actions().await;
+    assert!(topic_ops.iter().any(|a| matches!(
+        a,
+        RecordedAction::EditTopic {
+            chat_id: 500,
+            thread_id: 777,
+            name: Some(n),
+        } if n == "web-ui"
+    )));
+    assert!(topic_ops.iter().any(|a| matches!(
+        a,
+        RecordedAction::DeleteTopic {
+            chat_id: 500,
+            thread_id: 777,
+        }
+    )));
+
+    env.acp.shutdown().await;
+}
+
+#[tokio::test]
+async fn e2e_ipc_proactive_media_delivery_fallback_security_and_reanchor() {
+    use agy_tg::ipc::{IpcMediaItemReq, IpcRequest, start_ipc_server};
+    use agy_tg::mcp_bridge::{send_ipc_request, tools_list_payload};
+
+    let tools_json = tools_list_payload();
+    let names: Vec<&str> = tools_json["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert!(names.contains(&"telegram_send_file"));
+    assert!(names.contains(&"telegram_send_media_group"));
+
+    let env = setup_test_env("ipc_media", true, true).await;
+    let sock_path = env.dir.join("bridge_test.sock");
+    let token = "test_secret_ipc_token_123456".to_owned();
+    let ipc_handle = start_ipc_server(
+        Arc::clone(&env.engine.state),
+        sock_path.clone(),
+        token.clone(),
+    )
+    .unwrap();
+
+    let perm = fs::metadata(&sock_path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(perm, 0o600);
+
+    let png_bytes = vec![
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90,
+        0x77, 0x53, 0xDE,
+    ];
+    let mp4_bytes = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom".to_vec();
+    fs::write(env.dir.join("chart.png"), &png_bytes).unwrap();
+    fs::write(env.dir.join("demo.mp4"), &mp4_bytes).unwrap();
+    fs::write(env.dir.join(".env"), b"API_KEY=secret").unwrap();
+
+    let bad_tok = send_ipc_request(
+        &sock_path,
+        &IpcRequest {
+            token: "wrong_token".to_owned(),
+            action: "send_file".to_owned(),
+            chat_id: 500,
+            thread_id: None,
+            cwd: env.dir.to_string_lossy().into_owned(),
+            path: Some("chart.png".to_owned()),
+            kind: None,
+            caption: None,
+            has_spoiler: None,
+            items: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(!bad_tok.ok);
+
+    let blocked_env = send_ipc_request(
+        &sock_path,
+        &IpcRequest {
+            token: token.clone(),
+            action: "send_file".to_owned(),
+            chat_id: 500,
+            thread_id: None,
+            cwd: env.dir.to_string_lossy().into_owned(),
+            path: Some(".env".to_owned()),
+            kind: None,
+            caption: None,
+            has_spoiler: None,
+            items: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(!blocked_env.ok);
+
+    let ok_png = send_ipc_request(
+        &sock_path,
+        &IpcRequest {
+            token: token.clone(),
+            action: "send_file".to_owned(),
+            chat_id: 500,
+            thread_id: Some(77),
+            cwd: env.dir.to_string_lossy().into_owned(),
+            path: Some("chart.png".to_owned()),
+            kind: Some("auto".to_owned()),
+            caption: Some("Result <ok>".to_owned()),
+            has_spoiler: None,
+            items: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(ok_png.ok);
+    assert_eq!(ok_png.sent_as.as_deref(), Some("photo"));
+    assert!(env.engine.state.take_media_sent(500, 77).await);
+
+    env.tg.fail_next_photo_400.store(true, Ordering::SeqCst);
+    let fallback_doc = send_ipc_request(
+        &sock_path,
+        &IpcRequest {
+            token: token.clone(),
+            action: "send_file".to_owned(),
+            chat_id: 500,
+            thread_id: None,
+            cwd: env.dir.to_string_lossy().into_owned(),
+            path: Some("chart.png".to_owned()),
+            kind: Some("photo".to_owned()),
+            caption: None,
+            has_spoiler: None,
+            items: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(fallback_doc.ok);
+    assert_eq!(fallback_doc.sent_as.as_deref(), Some("document"));
+
+    let ok_vid = send_ipc_request(
+        &sock_path,
+        &IpcRequest {
+            token: token.clone(),
+            action: "send_file".to_owned(),
+            chat_id: 500,
+            thread_id: None,
+            cwd: env.dir.to_string_lossy().into_owned(),
+            path: Some("demo.mp4".to_owned()),
+            kind: Some("auto".to_owned()),
+            caption: None,
+            has_spoiler: Some(true),
+            items: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(ok_vid.ok);
+    assert_eq!(ok_vid.sent_as.as_deref(), Some("video"));
+
+    let ok_grp = send_ipc_request(
+        &sock_path,
+        &IpcRequest {
+            token,
+            action: "send_media_group".to_owned(),
+            chat_id: 500,
+            thread_id: None,
+            cwd: env.dir.to_string_lossy().into_owned(),
+            path: None,
+            kind: None,
+            caption: None,
+            has_spoiler: None,
+            items: Some(vec![
+                IpcMediaItemReq {
+                    path: "chart.png".to_owned(),
+                    kind: None,
+                    caption: Some("Chart".to_owned()),
+                    has_spoiler: None,
+                },
+                IpcMediaItemReq {
+                    path: "demo.mp4".to_owned(),
+                    kind: None,
+                    caption: None,
+                    has_spoiler: None,
+                },
+            ]),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(ok_grp.ok);
+    assert_eq!(ok_grp.message_ids.len(), 2);
+
+    let acts = env.tg.snapshot_actions().await;
+    assert!(acts.iter().any(|a| matches!(
+        a,
+        RecordedAction::SendPhoto { chat_id: 500, filename, caption: Some(c), .. }
+            if filename == "chart.png" && c == "Result &lt;ok&gt;"
+    )));
+    assert!(acts.iter().any(|a| matches!(
+        a,
+        RecordedAction::SendDocument { chat_id: 500, filename, .. } if filename == "chart.png"
+    )));
+    assert!(acts.iter().any(|a| matches!(
+        a,
+        RecordedAction::SendVideo { chat_id: 500, filename, .. } if filename == "demo.mp4"
+    )));
+    assert!(acts.iter().any(|a| matches!(
+        a,
+        RecordedAction::SendMediaGroup { chat_id: 500, filenames, .. } if filenames.len() == 2
+    )));
+
+    ipc_handle.abort();
     env.acp.shutdown().await;
 }

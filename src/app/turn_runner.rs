@@ -9,11 +9,12 @@ use crate::app::auth_flow::{
 use crate::app::commands::build_bot_commands;
 use crate::app::state::{ActiveTurnEntry, EngineState, QueuedPrompt, SessionMeta};
 use crate::error::AppError;
+use crate::markdown::rich::normalize_html_to_rich_html;
 use crate::markdown::{RenderOptions, escape_html};
 use crate::telegram::api::TelegramApi;
 use crate::telegram::streamer::TurnStreamer;
 use crate::telegram::types::{
-    EditMessageTextParams, InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions,
+    EditRichMessageParams, InlineKeyboardButton, InlineKeyboardMarkup, InputRichMessage,
 };
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -158,6 +159,18 @@ async fn execute_single_turn<T: TelegramApi + 'static>(
 ) -> Result<(), AppError> {
     let mut binding = load_binding(state, chat_id, thread_key).await?;
     binding.last_prompt_json = serde_json::to_string(&item.blocks).ok();
+    if binding.topic_name_implicit
+        && let Some(tid) = thread_id
+        && !item.plain_text.trim().is_empty()
+    {
+        let title = derive_topic_title(&item.plain_text);
+        let _ = state
+            .tg
+            .edit_forum_topic(chat_id, tid, Some(&title), None)
+            .await;
+        binding.topic_name = Some(title);
+        binding.topic_name_implicit = false;
+    }
     state.storage.save_binding(&binding)?;
 
     let session_id = match ensure_session_for_binding(state, &mut binding).await {
@@ -268,7 +281,8 @@ async fn execute_single_turn<T: TelegramApi + 'static>(
         .cancel_for_session(state.tg.as_ref(), &state.acp, &session_id)
         .await;
     let had_prompt = state.permissions.take_had_prompt(&session_id).await;
-    if had_prompt
+    let had_media = state.take_media_sent(chat_id, thread_key).await;
+    if (had_prompt || had_media)
         && let Some(old_pid) = streamer.placeholder_msg_id.take()
         && state.tg.delete_message(chat_id, old_pid).await.is_err()
     {
@@ -332,12 +346,12 @@ async fn execute_single_turn<T: TelegramApi + 'static>(
             if let Some(mid) = streamer.placeholder_msg_id {
                 let _ = state
                     .tg
-                    .edit_message_text(EditMessageTextParams {
+                    .edit_rich_message(EditRichMessageParams {
                         chat_id,
                         message_id: mid,
-                        text: body,
-                        parse_mode: Some("HTML".to_owned()),
-                        link_preview_options: Some(LinkPreviewOptions { is_disabled: true }),
+                        rich_message: InputRichMessage::from_html(normalize_html_to_rich_html(
+                            &body,
+                        )),
                         reply_markup: Some(markup),
                     })
                     .await;
@@ -440,5 +454,20 @@ pub async fn apply_meta_update<T: TelegramApi + 'static>(
                 let _ = tg.set_my_commands(&built).await;
             });
         }
+    }
+}
+
+fn derive_topic_title(prompt: &str) -> String {
+    let collapsed: String = prompt
+        .trim()
+        .trim_start_matches('/')
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let clipped: String = collapsed.chars().take(48).collect();
+    if clipped.trim().is_empty() {
+        "Chat".to_owned()
+    } else {
+        clipped.trim().to_owned()
     }
 }

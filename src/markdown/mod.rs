@@ -1,5 +1,6 @@
 pub mod chunker;
 pub mod compiler;
+pub mod rich;
 pub mod table;
 #[cfg(feature = "table-image")]
 pub mod table_image;

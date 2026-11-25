@@ -67,7 +67,7 @@ fn fnv1a_update(mut hash: u64, bytes: &[u8]) -> u64 {
 
 pub fn render_table(table: &CapturedTable, mode: TableMode, max_box_width: usize) -> String {
     match mode {
-        TableMode::Auto => {
+        TableMode::Rich | TableMode::Auto => {
             if let Some(boxed) = render_box_table(table, max_box_width, false) {
                 boxed
             } else {
