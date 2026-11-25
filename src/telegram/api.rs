@@ -15,6 +15,18 @@ use tokio::sync::Mutex;
 use tokio::time::{Duration, Instant};
 use tracing::warn;
 
+pub const ALLOWED_UPDATES: &[&str] = &[
+    "message",
+    "edited_message",
+    "callback_query",
+    "message_reaction",
+    "stopped_message_generation",
+];
+
+pub fn allowed_updates_vec() -> Vec<String> {
+    ALLOWED_UPDATES.iter().map(|s| (*s).to_owned()).collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 #[async_trait]
 pub trait TelegramApi: Send + Sync {
@@ -25,6 +37,15 @@ pub trait TelegramApi: Send + Sync {
         offset: Option<i64>,
         timeout_secs: u64,
     ) -> Result<Vec<Update>, AppError>;
+    async fn set_webhook(&self, _params: SetWebhookParams) -> Result<(), AppError> {
+        Ok(())
+    }
+    async fn delete_webhook(&self, _drop_pending_updates: bool) -> Result<(), AppError> {
+        Ok(())
+    }
+    async fn get_webhook_info(&self) -> Result<WebhookInfo, AppError> {
+        Ok(WebhookInfo::default())
+    }
     async fn set_my_commands(&self, commands: &[BotCommand]) -> Result<(), AppError>;
     async fn send_rich_message(&self, params: SendRichMessageParams) -> Result<Message, AppError>;
     async fn edit_rich_message(
@@ -495,7 +516,7 @@ impl TelegramApi for ReqwestTelegramApi {
         let body = json!({
             "offset": offset,
             "timeout": timeout_secs,
-            "allowed_updates": ["message", "edited_message", "callback_query", "message_reaction", "stopped_message_generation"]
+            "allowed_updates": ALLOWED_UPDATES
         });
         let url = self.endpoint("getUpdates");
         let resp = self
@@ -537,6 +558,25 @@ impl TelegramApi for ReqwestTelegramApi {
                 retry_after: parsed.parameters.and_then(|p| p.retry_after),
             })
         }
+    }
+
+    async fn set_webhook(&self, params: SetWebhookParams) -> Result<(), AppError> {
+        let _: bool = self.post_json("setWebhook", &params).await?;
+        Ok(())
+    }
+
+    async fn delete_webhook(&self, drop_pending_updates: bool) -> Result<(), AppError> {
+        let _: bool = self
+            .post_json(
+                "deleteWebhook",
+                &json!({ "drop_pending_updates": drop_pending_updates }),
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn get_webhook_info(&self) -> Result<WebhookInfo, AppError> {
+        self.post_json("getWebhookInfo", &json!({})).await
     }
 
     async fn set_my_commands(&self, commands: &[BotCommand]) -> Result<(), AppError> {

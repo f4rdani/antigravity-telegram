@@ -863,6 +863,7 @@ for line in sys.stdin:
             max_upload_mb: 10,
             ..Default::default()
         },
+        ..Default::default()
     };
     customize(&mut cfg);
 

@@ -164,3 +164,17 @@ Dokumen ini berisi daftar lengkap skenario pengujian nyata (real-human) untuk me
 4. **Pemulihan Crash & Restart Service**:
    - Jalankan `!pkill -9 -f "agy acp"` lalu kirim prompt baru → supervisor `agy-tg` otomatis respawn `agy acp` dan memanggil `session/resume` tanpa kehilangan konteks.
    - Jalankan `systemctl --user restart agy-tg.service` → `last_update_id` & session binding tetap utuh di `/data/state/agy-tg/state.db` tanpa memproses ulang pesan lama.
+
+---
+
+## Tahap 7 — Webhook Wake-on-Demand, Keamanan Lapisan & Activity Lease
+
+1. **Verifikasi `webhook-info` & Probe Negatif**:
+   - Jalankan `agy-tg webhook-info` → URL ter-registrasi (rahasia ter-redaksi), `pending_update_count = 0`, tanpa `last_error_message`.
+   - Kirim probe `curl` ke URL publik tanpa `_token` (`401` di edge Instabox), path salah (`404`), secret header salah/kosong (`404`), method `GET` (`405`), body `>1 MiB` (`413`).
+2. **Isolasi Env Rahasia**:
+   - Periksa `/proc/$(pgrep -f "agy acp")/environ` → nol kemunculan `TELEGRAM_BOT_TOKEN`, `INSTABOX_API_KEY`, `AGY_TG_WEBHOOK_SECRET`, `AGY_TG_WEBHOOK_PATH_SECRET`.
+3. **Wake-on-Demand & Activity Lease**:
+   - Biarkan `agent1` idle >30 menit sampai `instabox get agent1` berstatus `suspended` (`autoSuspendedAt` terisi).
+   - Kirim pesan Telegram → proxy Instabox membangunkan `agent1` dan bot membalas otomatis; `/status` menampilkan `Ingress: webhook` dan `Lease`.
+   - Jalankan task subagent panjang dengan jeda diam → `journalctl` menunjukkan `PUT` lease diambil/diperpanjang dan langsung `DELETE` setelah idle grace 3 menit usai selesai.

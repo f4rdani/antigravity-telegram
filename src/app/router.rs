@@ -6,22 +6,29 @@ use crate::app::cmd_exec::{CommandDispatch, handle_bridge_command};
 use crate::app::commands::{build_bot_commands, parse_slash_command};
 use crate::app::ephemeral::{EphemeralKind, send_ephemeral_html, track_and_prune_message};
 use crate::app::settings::apply_topic_rename;
-use crate::app::state::{EngineState, PendingIngressBatch};
+use crate::app::state::{EngineState, PendingIngressBatch, WebhookRuntimeStatus};
 use crate::app::turn_runner::{apply_meta_update, run_turn_worker};
-use crate::config::AppConfig;
+use crate::config::{AppConfig, IngressMode};
 use crate::error::AppError;
+use crate::instabox::port::ensure_published_port;
 use crate::security::{AccessGuard, SecretRedactor};
 use crate::storage::Storage;
-use crate::telegram::api::TelegramApi;
+use crate::telegram::api::{TelegramApi, allowed_updates_vec};
 use crate::telegram::media::extract_batch_context;
 use crate::telegram::types::{
     CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message, MessageGenerationStopped,
     MessageReactionUpdated, Update,
 };
+use crate::telegram::webhook::{
+    WebhookSecrets, WebhookServerState, compose_webhook_url, serve_webhook,
+};
+use chrono::Utc;
+use secrecy::ExposeSecret;
+use std::future::Future;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Notify, mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{Duration, sleep};
 use tracing::{error, info, warn};
@@ -55,6 +62,7 @@ impl<T: TelegramApi + 'static> BotEngine<T> {
             while let Some(ev) = rx.recv().await {
                 match ev {
                     AcpEvent::SessionUpdate { session_id, update } => {
+                        state.record_acp_activity().await;
                         apply_meta_update(&state, &session_id, &update).await;
                         let tx_opt = {
                             let guard = state.active_turns.lock().await;
@@ -68,6 +76,7 @@ impl<T: TelegramApi + 'static> BotEngine<T> {
                         }
                     }
                     AcpEvent::PermissionRequest { rpc_id, params } => {
+                        state.record_acp_activity().await;
                         let target = {
                             let turns = state.active_turns.lock().await;
                             turns
@@ -163,7 +172,19 @@ impl<T: TelegramApi + 'static> BotEngine<T> {
         })
     }
 
-    pub async fn run_polling(self: &Arc<Self>) -> Result<(), AppError> {
+    pub async fn dispatch_update(self: &Arc<Self>, upd: Update) {
+        if let Err(e) = self.state.storage.set_last_update_id(upd.update_id) {
+            warn!(error = %e, "failed to persist last_update_id");
+        }
+        let engine = Arc::clone(self);
+        tokio::spawn(async move {
+            if let Err(e) = engine.handle_update(upd).await {
+                error!(error = %e, "failed handling telegram update");
+            }
+        });
+    }
+
+    async fn sync_initial_commands(&self) {
         let initial_cmds = build_bot_commands(&[]);
         if let Err(e) = self.state.tg.set_my_commands(&initial_cmds).await {
             warn!(error = %e, "failed to sync initial bot commands");
@@ -171,17 +192,48 @@ impl<T: TelegramApi + 'static> BotEngine<T> {
             *self.state.synced_commands.lock().await =
                 initial_cmds.into_iter().map(|c| c.command).collect();
         }
+    }
+
+    pub async fn run_polling(self: &Arc<Self>) -> Result<(), AppError> {
+        self.run_with_shutdown(shutdown_signal()).await
+    }
+
+    pub async fn run_with_shutdown<F>(self: &Arc<Self>, shutdown_fut: F) -> Result<(), AppError>
+    where
+        F: Future<Output = ()>,
+    {
+        self.sync_initial_commands().await;
+        let res = match self.state.config.telegram.ingress {
+            IngressMode::Polling => self.run_polling_loop(shutdown_fut).await,
+            IngressMode::Webhook => self.run_webhook_loop(shutdown_fut).await,
+        };
+        self.state.acp.shutdown().await;
+        res
+    }
+
+    async fn run_polling_loop<F>(self: &Arc<Self>, shutdown_fut: F) -> Result<(), AppError>
+    where
+        F: Future<Output = ()>,
+    {
+        if let Err(e) = self.state.tg.delete_webhook(false).await {
+            warn!(error = %e, "deleteWebhook failed before polling; continuing");
+        }
+        *self.state.webhook_status.lock().await = WebhookRuntimeStatus {
+            mode: "polling".to_owned(),
+            listening: true,
+            pending_update_count: None,
+            last_error: None,
+            last_checked_epoch: Some(Utc::now().timestamp()),
+        };
 
         let mut offset = self.state.storage.get_last_update_id()?.map(|id| id + 1);
         let timeout_secs = self.state.config.telegram.poll_timeout_secs;
-
-        let shutdown = shutdown_signal();
-        tokio::pin!(shutdown);
+        tokio::pin!(shutdown_fut);
 
         info!("agy-tg polling started");
         loop {
             tokio::select! {
-                _ = &mut shutdown => {
+                _ = &mut shutdown_fut => {
                     info!("shutdown signal received");
                     break;
                 }
@@ -189,17 +241,8 @@ impl<T: TelegramApi + 'static> BotEngine<T> {
                     match res {
                         Ok(updates) => {
                             for upd in updates {
-                                let next_id = upd.update_id + 1;
-                                offset = Some(next_id);
-                                if let Err(e) = self.state.storage.set_last_update_id(upd.update_id) {
-                                    warn!(error = %e, "failed to persist last_update_id");
-                                }
-                                let engine = Arc::clone(self);
-                                tokio::spawn(async move {
-                                    if let Err(e) = engine.handle_update(upd).await {
-                                        error!(error = %e, "failed handling telegram update");
-                                    }
-                                });
+                                offset = Some(upd.update_id + 1);
+                                self.dispatch_update(upd).await;
                             }
                         }
                         Err(e) => {
@@ -210,7 +253,146 @@ impl<T: TelegramApi + 'static> BotEngine<T> {
                 }
             }
         }
-        self.state.acp.shutdown().await;
+        Ok(())
+    }
+
+    async fn run_webhook_loop<F>(self: &Arc<Self>, shutdown_fut: F) -> Result<(), AppError>
+    where
+        F: Future<Output = ()>,
+    {
+        let cfg = &self.state.config.webhook;
+        let path_secret = cfg
+            .path_secret
+            .as_ref()
+            .map(|s| s.expose_secret().to_owned())
+            .ok_or_else(|| AppError::Config("missing AGY_TG_WEBHOOK_PATH_SECRET".to_owned()))?;
+        let secret_token = cfg
+            .secret_token
+            .as_ref()
+            .map(|s| s.expose_secret().to_owned())
+            .ok_or_else(|| AppError::Config("missing AGY_TG_WEBHOOK_SECRET".to_owned()))?;
+
+        let listen_sock: std::net::SocketAddr = cfg
+            .listen_addr
+            .parse()
+            .map_err(|e| AppError::Config(format!("invalid webhook.listen_addr: {e}")))?;
+
+        let base_url = if !cfg.public_url.trim().is_empty() {
+            cfg.public_url.trim().to_owned()
+        } else {
+            ensure_published_port(listen_sock.port(), "agy-tg-webhook", cfg.port_access).await?
+        };
+        let full_url = compose_webhook_url(&base_url, &path_secret)?;
+
+        let (update_tx, mut update_rx) = mpsc::channel(256);
+        let (srv_shutdown_tx, srv_shutdown_rx) = watch::channel(false);
+        let srv_state = WebhookServerState::new(
+            WebhookSecrets {
+                path_secret,
+                secret_token: secret_token.clone(),
+            },
+            cfg.max_body_bytes,
+            Duration::from_secs(cfg.request_timeout_secs.max(1)),
+            cfg.max_concurrent_requests,
+            cfg.rate_limit_rps,
+            cfg.rate_limit_burst,
+            self.state.storage.clone(),
+            Arc::clone(&self.state.redactor),
+            update_tx,
+        );
+
+        let listen_addr = cfg.listen_addr.clone();
+        let mut srv_handle =
+            tokio::spawn(
+                async move { serve_webhook(&listen_addr, srv_state, srv_shutdown_rx).await },
+            );
+
+        let reg_res = ensure_telegram_webhook(
+            self.state.tg.as_ref(),
+            &full_url,
+            &secret_token,
+            cfg.max_connections,
+        )
+        .await;
+        match reg_res {
+            Ok(info_res) => {
+                let clean_err = info_res
+                    .last_error_message
+                    .as_deref()
+                    .map(|s| self.state.redactor.redact(s));
+                *self.state.webhook_status.lock().await = WebhookRuntimeStatus {
+                    mode: "webhook".to_owned(),
+                    listening: true,
+                    pending_update_count: Some(info_res.pending_update_count),
+                    last_error: clean_err,
+                    last_checked_epoch: Some(Utc::now().timestamp()),
+                };
+            }
+            Err(e) => {
+                let _ = srv_shutdown_tx.send(true);
+                let _ = tokio::time::timeout(Duration::from_secs(3), &mut srv_handle).await;
+                return Err(e);
+            }
+        }
+
+        let health_secs = cfg.health_check_interval_secs.max(60);
+        let mut health_tick = tokio::time::interval(Duration::from_secs(health_secs));
+        health_tick.tick().await;
+
+        tokio::pin!(shutdown_fut);
+        info!(listen = %cfg.listen_addr, "agy-tg webhook ingress active");
+
+        loop {
+            tokio::select! {
+                _ = &mut shutdown_fut => {
+                    info!("shutdown signal received; keeping webhook registered for queued delivery");
+                    break;
+                }
+                srv_res = &mut srv_handle => {
+                    match srv_res {
+                        Ok(Ok(())) => return Err(AppError::Io(std::io::Error::other("webhook server exited unexpectedly"))),
+                        Ok(Err(e)) => return Err(e),
+                        Err(e) => return Err(AppError::Io(std::io::Error::other(format!("webhook task panicked: {e}")))),
+                    }
+                }
+                maybe_upd = update_rx.recv() => {
+                    match maybe_upd {
+                        Some(upd) => self.dispatch_update(upd).await,
+                        None => break,
+                    }
+                }
+                _ = health_tick.tick() => {
+                    match ensure_telegram_webhook(
+                        self.state.tg.as_ref(),
+                        &full_url,
+                        &secret_token,
+                        cfg.max_connections,
+                    ).await {
+                        Ok(info_res) => {
+                            let clean_err = info_res
+                                .last_error_message
+                                .as_deref()
+                                .map(|s| self.state.redactor.redact(s));
+                            *self.state.webhook_status.lock().await = WebhookRuntimeStatus {
+                                mode: "webhook".to_owned(),
+                                listening: true,
+                                pending_update_count: Some(info_res.pending_update_count),
+                                last_error: clean_err,
+                                last_checked_epoch: Some(Utc::now().timestamp()),
+                            };
+                        }
+                        Err(e) => {
+                            let clean = self.state.redactor.redact(&e.to_string());
+                            warn!(error = %clean, "periodic webhook health check failed");
+                            self.state.webhook_status.lock().await.last_error = Some(clean);
+                        }
+                    }
+                }
+            }
+        }
+
+        let _ = srv_shutdown_tx.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(5), srv_handle).await;
         Ok(())
     }
 
@@ -899,7 +1081,32 @@ impl<T: TelegramApi + 'static> BotEngine<T> {
     }
 }
 
-async fn shutdown_signal() {
+pub async fn ensure_telegram_webhook(
+    tg: &dyn TelegramApi,
+    full_url: &str,
+    secret_token: &str,
+    max_connections: u8,
+) -> Result<crate::telegram::types::WebhookInfo, AppError> {
+    let cur = tg.get_webhook_info().await?;
+    let needs_set = cur.url != full_url
+        || cur.max_connections != Some(u32::from(max_connections))
+        || cur.last_error_message.is_some();
+    if needs_set {
+        tg.set_webhook(crate::telegram::types::SetWebhookParams {
+            url: full_url.to_owned(),
+            secret_token: Some(secret_token.to_owned()),
+            max_connections: Some(max_connections),
+            allowed_updates: allowed_updates_vec(),
+            drop_pending_updates: Some(false),
+        })
+        .await?;
+        tg.get_webhook_info().await
+    } else {
+        Ok(cur)
+    }
+}
+
+pub async fn shutdown_signal() {
     let ctrl_c = async {
         let _ = tokio::signal::ctrl_c().await;
     };

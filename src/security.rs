@@ -3,6 +3,31 @@ use crate::error::AppError;
 use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 
+pub const CHILD_ENV_DENYLIST: &[&str] = &[
+    "TELEGRAM_BOT_TOKEN",
+    "INSTABOX_API_KEY",
+    "AGY_TG_WEBHOOK_SECRET",
+    "AGY_TG_WEBHOOK_PATH_SECRET",
+    "AGY_TG_WEBHOOK_URL",
+];
+
+pub fn strip_child_env(cmd: &mut tokio::process::Command) {
+    for key in CHILD_ENV_DENYLIST {
+        cmd.env_remove(key);
+    }
+}
+
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 #[derive(Debug, Clone)]
 pub struct AccessGuard {
     allowed_users: HashSet<i64>,
@@ -71,6 +96,7 @@ impl SecretRedactor {
             }
         }
         out = redact_prefixed_token(&out, "ibk_", 16, "[REDACTED_IBK]");
+        out = redact_prefixed_token(&out, "ibp_", 16, "[REDACTED_IBP]");
         out = redact_prefixed_token(&out, "AIza", 24, "[REDACTED_GOOGLE_KEY]");
         out = redact_prefixed_token(&out, "ya29.", 20, "[REDACTED_OAUTH_TOKEN]");
         out = redact_prefixed_token(&out, "Bearer ", 16, "Bearer [REDACTED]");

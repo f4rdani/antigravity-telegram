@@ -1,5 +1,8 @@
 use agy_tg::config::{AppConfig, PermissionPolicy, TableMode, TelegramConfig, Verbosity};
-use agy_tg::security::{AccessGuard, SecretRedactor, safe_join_under, sanitize_filename};
+use agy_tg::security::{
+    AccessGuard, CHILD_ENV_DENYLIST, SecretRedactor, constant_time_eq, safe_join_under,
+    sanitize_filename, strip_child_env,
+};
 use agy_tg::storage::Storage;
 use std::fs;
 use std::path::PathBuf;
@@ -161,4 +164,44 @@ fn test_resolve_agent_send_path_allows_workspace_and_blocks_secrets() {
     assert!(resolve_agent_send_path(&base, "/proc/version", &blocked).is_err());
 
     let _ = fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn test_child_env_isolation_strips_sensitive_vars() {
+    let mut cmd = tokio::process::Command::new("/bin/sh");
+    for (idx, key) in CHILD_ENV_DENYLIST.iter().enumerate() {
+        cmd.env(key, format!("dummy_secret_val_{idx}"));
+    }
+    strip_child_env(&mut cmd);
+    cmd.env("SAFE_VAR_TEST", "visible_123");
+    cmd.args(["-c", "env"]);
+    let out = cmd.output().await.unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("SAFE_VAR_TEST=visible_123"));
+    for key in CHILD_ENV_DENYLIST {
+        assert!(
+            !stdout.contains(&format!("{key}=")),
+            "child inherited secret env var {key}"
+        );
+    }
+}
+
+#[test]
+fn test_constant_time_eq_and_ibp_redaction() {
+    assert!(constant_time_eq(b"secret_value_123", b"secret_value_123"));
+    assert!(!constant_time_eq(b"secret_value_123", b"secret_value_124"));
+    assert!(!constant_time_eq(b"short", b"longer"));
+    assert!(constant_time_eq(b"", b""));
+
+    let mut redactor = SecretRedactor::new(vec!["webhook_path_secret_abcdefgh12345678".to_owned()]);
+    redactor.add_secret("webhook_header_secret_zyxwvut98765432".to_owned());
+    let sample = "url=https://8787-abc.instabox.tech/tg/webhook_path_secret_abcdefgh12345678?_token=ibp_abcdefghijklmnopqrstuvwxyz123456 hdr=webhook_header_secret_zyxwvut98765432 key=ibk_1234567890abcdef123456";
+    let clean = redactor.redact(sample);
+    assert!(!clean.contains("webhook_path_secret_abcdefgh12345678"));
+    assert!(!clean.contains("webhook_header_secret_zyxwvut98765432"));
+    assert!(!clean.contains("ibp_abcdefghijklmnopqrstuvwxyz123456"));
+    assert!(!clean.contains("ibk_1234567890abcdef123456"));
+    assert!(clean.contains("[REDACTED_IBP]"));
+    assert!(clean.contains("[REDACTED_IBK]"));
 }

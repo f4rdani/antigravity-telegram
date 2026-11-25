@@ -12,7 +12,7 @@ use lru::LruCache;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use tokio::sync::{Mutex, mpsc};
 use tokio::time::Instant;
 
@@ -147,6 +147,110 @@ pub struct PendingIngressBatch {
     pub seq: u64,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct WebhookRuntimeStatus {
+    pub mode: String,
+    pub listening: bool,
+    pub pending_update_count: Option<i64>,
+    pub last_error: Option<String>,
+    pub last_checked_epoch: Option<i64>,
+}
+
+impl WebhookRuntimeStatus {
+    pub fn format_summary(&self) -> String {
+        let mode = if self.mode.is_empty() {
+            "polling"
+        } else {
+            self.mode.as_str()
+        };
+        if mode == "polling" {
+            return if self.listening {
+                "polling \u{2705}".to_owned()
+            } else {
+                "polling".to_owned()
+            };
+        }
+        let icon = if self.listening && self.last_error.is_none() {
+            "\u{2705}"
+        } else if self.listening {
+            "\u{26a0}\u{fe0f}"
+        } else {
+            "\u{23f3}"
+        };
+        let pending = self
+            .pending_update_count
+            .map(|c| format!("pending {c}"))
+            .unwrap_or_else(|| "pending -".to_owned());
+        match &self.last_error {
+            Some(err) => {
+                let short: String = err.chars().take(60).collect();
+                format!("webhook {icon} \u{00b7} {pending} \u{00b7} err: {short}")
+            }
+            None => format!("webhook {icon} \u{00b7} {pending} \u{00b7} last err -"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct LeaseStatusSnapshot {
+    pub enabled: bool,
+    pub phase: String,
+    pub held_since_epoch: Option<i64>,
+    pub reason: Option<String>,
+    pub last_error: Option<String>,
+    pub max_run_remaining_mins: Option<i64>,
+}
+
+impl LeaseStatusSnapshot {
+    pub fn format_summary(&self) -> String {
+        if !self.enabled {
+            return match &self.last_error {
+                Some(e) => format!("disabled ({e})"),
+                None => "disabled".to_owned(),
+            };
+        }
+        let mut out = match self.phase.as_str() {
+            "held" => {
+                let mins = self
+                    .held_since_epoch
+                    .map(|ts| ((chrono::Utc::now().timestamp() - ts).max(0)) / 60)
+                    .unwrap_or(0);
+                let reason = self.reason.as_deref().unwrap_or("active");
+                format!("held {mins}m ({reason})")
+            }
+            "grace" => "grace (releasing soon)".to_owned(),
+            "cap_reached" => "cap reached (released)".to_owned(),
+            _ => "idle (released)".to_owned(),
+        };
+        if let Some(rem) = self.max_run_remaining_mins {
+            out.push_str(&format!(" \u{00b7} ~{rem}m run left"));
+        }
+        if let Some(err) = &self.last_error {
+            let short: String = err.chars().take(48).collect();
+            out.push_str(&format!(" \u{00b7} err: {short}"));
+        }
+        out
+    }
+}
+
+pub struct BridgeJobGuard {
+    counter: Arc<AtomicUsize>,
+}
+
+impl BridgeJobGuard {
+    pub fn acquire<T>(state: &EngineState<T>) -> Self {
+        let counter = Arc::clone(&state.active_bridge_jobs);
+        counter.fetch_add(1, Ordering::SeqCst);
+        Self { counter }
+    }
+}
+
+impl Drop for BridgeJobGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 pub type QueuedPromptMap = Arc<Mutex<HashMap<(i64, i64), VecDeque<QueuedPrompt>>>>;
 pub type IngressBatchMap = Arc<Mutex<HashMap<(i64, i64, i64), PendingIngressBatch>>>;
 
@@ -174,6 +278,10 @@ pub struct EngineState<T> {
     pub bot_username: Arc<Mutex<Option<String>>>,
     pub ipc_bridge: Arc<Mutex<Option<crate::ipc::IpcBridgeConfig>>>,
     pub media_sent_turns: Arc<Mutex<HashSet<(i64, i64)>>>,
+    pub last_acp_event_at: Mutex<Option<Instant>>,
+    pub active_bridge_jobs: Arc<AtomicUsize>,
+    pub webhook_status: Mutex<WebhookRuntimeStatus>,
+    pub lease_status: Mutex<LeaseStatusSnapshot>,
 }
 
 impl<T> EngineState<T> {
@@ -209,6 +317,10 @@ impl<T> EngineState<T> {
             bot_username: Arc::new(Mutex::new(None)),
             ipc_bridge: Arc::new(Mutex::new(None)),
             media_sent_turns: Arc::new(Mutex::new(HashSet::new())),
+            last_acp_event_at: Mutex::new(None),
+            active_bridge_jobs: Arc::new(AtomicUsize::new(0)),
+            webhook_status: Mutex::new(WebhookRuntimeStatus::default()),
+            lease_status: Mutex::new(LeaseStatusSnapshot::default()),
         }
     }
 
@@ -232,5 +344,9 @@ impl<T> EngineState<T> {
 
     pub async fn set_ipc_bridge(&self, cfg: crate::ipc::IpcBridgeConfig) {
         *self.ipc_bridge.lock().await = Some(cfg);
+    }
+
+    pub async fn record_acp_activity(&self) {
+        *self.last_acp_event_at.lock().await = Some(Instant::now());
     }
 }

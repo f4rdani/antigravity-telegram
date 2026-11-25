@@ -2,6 +2,7 @@ pub mod acp;
 pub mod app;
 pub mod config;
 pub mod error;
+pub mod instabox;
 pub mod ipc;
 pub mod markdown;
 pub mod mcp_bridge;

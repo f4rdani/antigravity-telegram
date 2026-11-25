@@ -51,6 +51,10 @@ impl PermissionBroker {
         self.prompted_sessions.lock().await.remove(session_id)
     }
 
+    pub async fn pending_count(&self) -> usize {
+        self.pending.lock().await.len()
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub async fn present_request(
         self: &Arc<Self>,

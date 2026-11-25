@@ -1,4 +1,5 @@
 [telegram]
+ingress = "webhook"
 allowed_user_ids = [123456789]
 poll_timeout_secs = 30
 dm_edit_interval_ms = 2000
@@ -36,3 +37,27 @@ db_path = "/data/state/agy-tg/state.db"
 upload_dir = ".agy-tg-uploads"
 max_upload_mb = 20
 max_send_file_mb = 49
+
+[webhook]
+listen_addr = "127.0.0.1:8787"
+public_url = ""
+port_access = "auto"
+max_connections = 1
+max_body_bytes = 1048576
+request_timeout_secs = 10
+max_concurrent_requests = 32
+rate_limit_rps = 20
+rate_limit_burst = 40
+health_check_interval_secs = 600
+
+[instabox]
+activity_lease_enabled = true
+api_base_url = "https://api.instabox.sh"
+machine_id = ""
+lease_ttl_secs = 300
+lease_renew_secs = 120
+idle_grace_secs = 180
+poll_interval_secs = 15
+cpu_busy_ticks_per_min = 30
+max_lease_hours = 8
+max_run_warning_mins = 10

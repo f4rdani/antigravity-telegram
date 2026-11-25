@@ -1,7 +1,11 @@
 use agy_tg::acp::client::AcpClient;
 use agy_tg::app::BotEngine;
+use agy_tg::app::router::shutdown_signal;
+use agy_tg::app::state::LeaseStatusSnapshot;
 use agy_tg::config::{AppConfig, TableMode};
 use agy_tg::error::AppError;
+use agy_tg::instabox::activity::spawn_lease_keeper;
+use agy_tg::instabox::api::{HttpInstaboxApi, InstaboxApi, resolve_machine_id};
 use agy_tg::markdown::{RenderOptions, render_markdown_to_telegram};
 use agy_tg::security::{AccessGuard, SecretRedactor};
 use agy_tg::storage::Storage;
@@ -35,6 +39,10 @@ enum Commands {
         #[arg(long, default_value = "/data/config/agy-tg/config.toml")]
         config: PathBuf,
     },
+    WebhookInfo {
+        #[arg(long, default_value = "/data/config/agy-tg/config.toml")]
+        config: PathBuf,
+    },
     RenderTest {
         file: PathBuf,
         #[arg(long, default_value = "auto")]
@@ -62,6 +70,7 @@ async fn main() -> anyhow::Result<()> {
     match cli.command {
         Commands::Run { config } => run_daemon(config).await?,
         Commands::Check { config } => run_check(config).await?,
+        Commands::WebhookInfo { config } => run_webhook_info(config).await?,
         Commands::RenderTest {
             file,
             table_mode,
@@ -77,7 +86,7 @@ async fn run_daemon(config_path: PathBuf) -> Result<(), AppError> {
     cfg.validate_for_run()?;
     let guard = AccessGuard::from_config(&cfg.telegram)?;
     let token = cfg.require_bot_token()?.clone();
-    let redactor = Arc::new(SecretRedactor::new(vec![token.expose_secret().to_owned()]));
+    let redactor = Arc::new(SecretRedactor::new(cfg.secret_literals()));
     let storage = Storage::open(&cfg.storage.db_path)?;
 
     let tg = Arc::new(ReqwestTelegramApi::new(
@@ -147,7 +156,113 @@ async fn run_daemon(config_path: PathBuf) -> Result<(), AppError> {
         })
         .await;
     let _ev_handle = engine.start_event_loop(ev_rx);
-    engine.run_polling().await
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let instabox_cfg = engine.state.config.instabox.clone();
+    let lease_handle = if instabox_cfg.activity_lease_enabled {
+        let machine_id = resolve_machine_id(&instabox_cfg.machine_id);
+        let api_key = instabox_cfg
+            .api_key
+            .as_ref()
+            .map(|s| s.expose_secret().to_owned());
+        match (machine_id, api_key) {
+            (Some(mid), Some(key)) => {
+                match HttpInstaboxApi::new(
+                    instabox_cfg.api_base_url.clone(),
+                    mid,
+                    key,
+                    Arc::clone(&engine.state.redactor),
+                ) {
+                    Ok(client) => {
+                        let api: Arc<dyn InstaboxApi> = Arc::new(client);
+                        Some(spawn_lease_keeper(
+                            Arc::clone(&engine.state),
+                            api,
+                            shutdown_rx,
+                        ))
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "failed creating Instabox API client; lease keeper disabled");
+                        *engine.state.lease_status.lock().await = LeaseStatusSnapshot {
+                            enabled: false,
+                            phase: "disabled".to_owned(),
+                            last_error: Some("client init error".to_owned()),
+                            ..Default::default()
+                        };
+                        None
+                    }
+                }
+            }
+            (None, _) => {
+                tracing::warn!("instabox machine ID not found; activity lease disabled");
+                *engine.state.lease_status.lock().await = LeaseStatusSnapshot {
+                    enabled: false,
+                    phase: "disabled".to_owned(),
+                    last_error: Some("no machine ID".to_owned()),
+                    ..Default::default()
+                };
+                None
+            }
+            (_, None) => {
+                tracing::warn!("INSTABOX_API_KEY not set; activity lease disabled");
+                *engine.state.lease_status.lock().await = LeaseStatusSnapshot {
+                    enabled: false,
+                    phase: "disabled".to_owned(),
+                    last_error: Some("INSTABOX_API_KEY not set".to_owned()),
+                    ..Default::default()
+                };
+                None
+            }
+        }
+    } else {
+        *engine.state.lease_status.lock().await = LeaseStatusSnapshot {
+            enabled: false,
+            phase: "disabled".to_owned(),
+            ..Default::default()
+        };
+        None
+    };
+
+    let run_res = engine
+        .run_with_shutdown(async move {
+            shutdown_signal().await;
+            let _ = shutdown_tx.send(true);
+        })
+        .await;
+
+    if let Some(h) = lease_handle {
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(6), h).await;
+    }
+    run_res
+}
+
+async fn run_webhook_info(config_path: PathBuf) -> Result<(), AppError> {
+    let cfg = AppConfig::load(Some(&config_path))?;
+    let token = cfg.require_bot_token()?.clone();
+    let redactor = Arc::new(SecretRedactor::new(cfg.secret_literals()));
+    let tg = ReqwestTelegramApi::new(
+        cfg.telegram.api_base_url.clone(),
+        token,
+        Arc::clone(&redactor),
+    )?;
+    let info = tg.get_webhook_info().await?;
+    let safe_url = if info.url.is_empty() {
+        "<unset>".to_owned()
+    } else {
+        redactor.redact(&info.url)
+    };
+    let safe_err = info
+        .last_error_message
+        .as_deref()
+        .map(|s| redactor.redact(s))
+        .unwrap_or_else(|| "none".to_owned());
+    println!("ingress_config={}", cfg.telegram.ingress);
+    println!("url={safe_url}");
+    println!("has_custom_certificate={}", info.has_custom_certificate);
+    println!("pending_update_count={}", info.pending_update_count);
+    println!("max_connections={:?}", info.max_connections);
+    println!("last_error_date={:?}", info.last_error_date);
+    println!("last_error_message={safe_err}");
+    Ok(())
 }
 
 async fn run_check(config_path: PathBuf) -> Result<(), AppError> {
@@ -184,7 +299,7 @@ async fn run_check(config_path: PathBuf) -> Result<(), AppError> {
 
     match cfg.require_bot_token() {
         Ok(token) => {
-            let tg_redactor = Arc::new(SecretRedactor::new(vec![token.expose_secret().to_owned()]));
+            let tg_redactor = Arc::new(SecretRedactor::new(cfg.secret_literals()));
             let tg = ReqwestTelegramApi::new(
                 cfg.telegram.api_base_url.clone(),
                 token.clone(),

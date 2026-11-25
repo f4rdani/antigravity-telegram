@@ -114,7 +114,12 @@ impl Storage {
              CREATE TABLE IF NOT EXISTS bot_state (
                  key TEXT PRIMARY KEY,
                  value TEXT NOT NULL
-             );",
+             );
+             CREATE TABLE IF NOT EXISTS seen_updates (
+                 update_id INTEGER PRIMARY KEY,
+                 seen_at INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_seen_updates_at ON seen_updates (seen_at ASC);",
         )
         .map_err(|e| AppError::Storage(e.to_string()))?;
 
@@ -629,6 +634,34 @@ impl Storage {
 
     pub fn set_last_update_id(&self, update_id: i64) -> Result<(), AppError> {
         self.set_state("last_update_id", &update_id.to_string())
+    }
+
+    pub fn mark_update_seen(&self, update_id: i64, now_epoch: i64) -> Result<bool, AppError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| AppError::Storage(e.to_string()))?;
+        let inserted = conn
+            .execute(
+                "INSERT OR IGNORE INTO seen_updates (update_id, seen_at) VALUES (?1, ?2)",
+                params![update_id, now_epoch],
+            )
+            .map_err(|e| AppError::Storage(e.to_string()))?;
+        Ok(inserted == 1)
+    }
+
+    pub fn prune_seen_updates(&self, older_than_epoch: i64) -> Result<usize, AppError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| AppError::Storage(e.to_string()))?;
+        let deleted = conn
+            .execute(
+                "DELETE FROM seen_updates WHERE seen_at < ?1",
+                params![older_than_epoch],
+            )
+            .map_err(|e| AppError::Storage(e.to_string()))?;
+        Ok(deleted)
     }
 
     pub fn get_state(&self, key: &str) -> Result<Option<String>, AppError> {

@@ -24,7 +24,7 @@ Test           : cargo test --all-features
 Formatter      : cargo fmt --all -- --check
 Linter         : cargo clippy --all-targets --all-features -- -D warnings
 Type checker   : rustc / cargo check --all-targets --all-features
-Architecture   : Telegram polling/IPC (router, ipc, mcp_bridge) -> app orchestration (cmd_exec, callbacks, turn_runner, permissions, auth_flow) -> ACP client / Markdown rich compiler / Telegram Bot API 10.5 client / SQLite storage.
+Architecture   : Telegram polling+webhook/IPC (router, webhook, ipc, mcp_bridge) -> app orchestration (cmd_exec, callbacks, turn_runner, permissions, auth_flow) -> Instabox activity lease keeper -> ACP client / Markdown rich compiler / Telegram Bot API 10.5 client / SQLite storage.
 Golden examples: src/markdown/rich.rs, src/telegram/api.rs, src/ipc.rs, src/app/turn_runner.rs, tests/real_human_e2e_tests.rs
 Banned patterns: (1) any Rust comments //, ///, //!, /* */ in src/ & tests/; (2) legacy plain sendMessage/editMessageText(text) instead of sendRichMessage/editMessageText(rich_message); (3) unwrap/panic in production code (src/); (4) leaking TELEGRAM_BOT_TOKEN or IPC secrets to agy or logs; (5) raw byte slicing on UTF-8 strings; (6) swallowing errors silently.
 ```
@@ -164,3 +164,4 @@ If one task fails verification 3x in a row, **STOP** and split the task or re-ev
 | 2026-11-23 | Tables rendered as ASCII/cards & `agy` couldn't send files | Missing Bot API 10.5 Rich Messages, Topic Sidebar & MCP file bridge | Native `<table bordered striped>`, 100% `rich_message`, `setMySettings` topics, `mcp-bridge` + IPC | Yes (this milestone) |
 | 2026-11-25 | Windows PowerShell UTF-8 pipe mangling & NUL byte literal | CP1252 stdin & non-raw Python string | Base64-encode scratch Python scripts & use raw strings `r'''...'''` | Yes (workflow + check) |
 | 2026-11-25 | `mcp_telegram_bridge` blocked by permission card in `auto` mode | Unrecognized MCP tool title in `router.rs` | Auto-approve `mcp_telegram_bridge_*` unless policy is `interactive` | Yes (`router.rs`) |
+| 2026-11-25 | `agy` child processes inherited `TELEGRAM_BOT_TOKEN` & daemon secrets | Child env secret leak | `CHILD_ENV_DENYLIST` + `strip_child_env` at all `Command::new` sites + regression test | Yes (`security.rs`, `client.rs`, `auth.rs`, `commands.rs`) |

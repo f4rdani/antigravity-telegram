@@ -10,7 +10,8 @@ ExecStart=/data/home/.local/bin/agy-tg run --config /data/config/agy-tg/config.t
 WorkingDirectory=/data/workspace
 Restart=on-failure
 RestartSec=3
-TimeoutStopSec=15
+KillSignal=SIGTERM
+TimeoutStopSec=20
 StandardOutput=journal
 StandardError=journal
 

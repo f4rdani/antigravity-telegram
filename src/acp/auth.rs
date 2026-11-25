@@ -16,7 +16,9 @@ pub struct LoginSession {
 
 impl LoginSession {
     pub async fn start(agy_binary: &Path) -> Result<Self, AppError> {
-        let mut child = Command::new(agy_binary)
+        let mut cmd = Command::new(agy_binary);
+        crate::security::strip_child_env(&mut cmd);
+        let mut child = cmd
             .args(["acp", "--login"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

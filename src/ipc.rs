@@ -1,7 +1,7 @@
 use crate::app::state::EngineState;
 use crate::error::AppError;
 use crate::markdown::escape_html;
-use crate::security::resolve_agent_send_path;
+use crate::security::{constant_time_eq, resolve_agent_send_path};
 use crate::telegram::api::TelegramApi;
 use crate::telegram::types::{MediaGroupItem, MediaKind, SendFileRequest};
 use serde::{Deserialize, Serialize};
@@ -89,17 +89,6 @@ fn to_hex(bytes: &[u8]) -> String {
         out.push_str(&format!("{b:02x}"));
     }
     out
-}
-
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
 }
 
 pub fn build_mcp_server_entry(
@@ -464,6 +453,7 @@ pub async fn process_ipc_request<T: TelegramApi + 'static>(
     let thread_key = thread_id.unwrap_or(0);
     let max_mb = state.config.storage.max_send_file_mb;
 
+    let _bridge_job = crate::app::state::BridgeJobGuard::acquire(state);
     match req.action.as_str() {
         "send_file" => {
             let Some(path_str) = req.path.as_deref() else {

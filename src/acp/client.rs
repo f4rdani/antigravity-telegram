@@ -10,7 +10,7 @@ use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{Mutex, RwLock, mpsc, oneshot};
@@ -50,6 +50,7 @@ pub struct AcpClient {
     stderr_tail: Arc<Mutex<VecDeque<String>>>,
     init_info: RwLock<Option<InitializeResult>>,
     log_start_offset: AtomicU64,
+    child_pid: Arc<AtomicU32>,
 }
 
 impl AcpClient {
@@ -67,6 +68,7 @@ impl AcpClient {
             stderr_tail: Arc::new(Mutex::new(VecDeque::with_capacity(64))),
             init_info: RwLock::new(None),
             log_start_offset: AtomicU64::new(0),
+            child_pid: Arc::new(AtomicU32::new(0)),
         }
     }
 
@@ -134,7 +136,13 @@ impl AcpClient {
         self.connect_and_initialize().await
     }
 
+    pub fn child_pid(&self) -> Option<u32> {
+        let pid = self.child_pid.load(Ordering::Relaxed);
+        if pid == 0 { None } else { Some(pid) }
+    }
+
     pub async fn shutdown(&self) {
+        self.child_pid.store(0, Ordering::SeqCst);
         let existing = self.conn.lock().await.take();
         if let Some(mut c) = existing {
             c.alive.store(false, Ordering::SeqCst);
@@ -359,6 +367,7 @@ impl AcpClient {
         self.log_start_offset.store(0, Ordering::Relaxed);
 
         let mut cmd = Command::new(&cfg.binary);
+        crate::security::strip_child_env(&mut cmd);
         cmd.arg("acp");
         cmd.arg("--log-file").arg(&cfg.acp_log_file);
         if cfg.permission_policy == PermissionPolicy::Full {
@@ -383,6 +392,8 @@ impl AcpClient {
             .map_err(|e| {
                 AppError::AcpDisconnected(format!("failed to spawn {}: {e}", cfg.binary.display()))
             })?;
+        self.child_pid
+            .store(child.id().unwrap_or(0), Ordering::SeqCst);
 
         let stdin = child
             .stdin
@@ -402,6 +413,7 @@ impl AcpClient {
 
         let reader_pending = Arc::clone(&pending);
         let reader_alive = Arc::clone(&alive);
+        let reader_pid = Arc::clone(&self.child_pid);
         let reader_tx = self.event_tx.clone();
         tokio::spawn(async move {
             let mut lines = BufReader::new(stdout).lines();
@@ -456,6 +468,7 @@ impl AcpClient {
                     }
                 }
             }
+            reader_pid.store(0, Ordering::SeqCst);
             reader_alive.store(false, Ordering::SeqCst);
             let mut map = reader_pending.lock().await;
             for (_, sender) in map.drain() {

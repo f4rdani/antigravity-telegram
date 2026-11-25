@@ -724,3 +724,32 @@ pub struct MediaGroupItem {
     pub caption: Option<String>,
     pub has_spoiler: bool,
 }
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct SetWebhookParams {
+    pub url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub secret_token: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_connections: Option<u8>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub allowed_updates: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub drop_pending_updates: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct WebhookInfo {
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub has_custom_certificate: bool,
+    #[serde(default)]
+    pub pending_update_count: i64,
+    #[serde(default)]
+    pub last_error_date: Option<i64>,
+    #[serde(default)]
+    pub last_error_message: Option<String>,
+    #[serde(default)]
+    pub max_connections: Option<u32>,
+}

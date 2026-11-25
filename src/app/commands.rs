@@ -223,6 +223,7 @@ pub async fn run_host_command(
     redactor: &SecretRedactor,
 ) -> Result<(i32, String), AppError> {
     let mut cmd = Command::new(program);
+    crate::security::strip_child_env(&mut cmd);
     cmd.args(args)
         .current_dir(cwd)
         .stdout(Stdio::piped())
@@ -256,6 +257,8 @@ pub async fn collect_host_status(
     auto_delete_secs: u64,
     msg_count: usize,
     msg_limit: usize,
+    ingress_summary: &str,
+    lease_summary: &str,
 ) -> String {
     let alive = acp.is_alive().await;
     let info = acp.agent_info().await;
@@ -304,7 +307,7 @@ pub async fn collect_host_status(
         format!("{msg_count}/{msg_limit}")
     };
     format!(
-        "<h3>🖥 Host &amp; ACP Status</h3>        <table bordered striped>        <tr><th>Component</th><th>Value</th></tr>        <tr><td><b>ACP</b></td><td>{}</td></tr>        <tr><td><b>Session</b></td><td><code>{}</code></td></tr>        <tr><td><b>CWD</b></td><td><code>{}</code></td></tr>        <tr><td><b>Model</b></td><td><code>{}</code></td></tr>        <tr><td><b>Effort</b></td><td><code>{}</code></td></tr>        <tr><td><b>Mode / Policy</b></td><td><code>{}</code> · <code>{}</code></td></tr>        <tr><td><b>Cleanup</b></td><td>auto-delete=<code>{}</code> · msgs=<code>{}</code></td></tr>        <tr><td><b>Render</b></td><td>verbose=<code>{}</code> · table=<code>{}</code></td></tr>        <tr><td><b>Load</b></td><td><code>{}</code></td></tr>        <tr><td><b>Memory</b></td><td><code>{}</code></td></tr>        <tr><td><b>Disk /data</b></td><td><code>{}</code></td></tr>        </table>",
+        "<h3>🖥 Host &amp; ACP Status</h3>        <table bordered striped>        <tr><th>Component</th><th>Value</th></tr>        <tr><td><b>ACP</b></td><td>{}</td></tr>        <tr><td><b>Session</b></td><td><code>{}</code></td></tr>        <tr><td><b>CWD</b></td><td><code>{}</code></td></tr>        <tr><td><b>Model</b></td><td><code>{}</code></td></tr>        <tr><td><b>Effort</b></td><td><code>{}</code></td></tr>        <tr><td><b>Mode / Policy</b></td><td><code>{}</code> · <code>{}</code></td></tr>        <tr><td><b>Cleanup</b></td><td>auto-delete=<code>{}</code> · msgs=<code>{}</code></td></tr>        <tr><td><b>Render</b></td><td>verbose=<code>{}</code> · table=<code>{}</code></td></tr>        <tr><td><b>Ingress</b></td><td><code>{}</code></td></tr>        <tr><td><b>Lease</b></td><td><code>{}</code></td></tr>        <tr><td><b>Load</b></td><td><code>{}</code></td></tr>        <tr><td><b>Memory</b></td><td><code>{}</code></td></tr>        <tr><td><b>Disk /data</b></td><td><code>{}</code></td></tr>        </table>",
         escape_html(&acp_str),
         escape_html(binding.session_id.as_deref().unwrap_or("none")),
         escape_html(&binding.cwd),
@@ -316,6 +319,8 @@ pub async fn collect_host_status(
         escape_html(&cap_str),
         escape_html(binding.verbosity.as_str()),
         escape_html(binding.table_mode.as_str()),
+        escape_html(ingress_summary),
+        escape_html(lease_summary),
         escape_html(&load),
         escape_html(&mem_line),
         escape_html(&disk_line)

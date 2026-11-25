@@ -131,9 +131,92 @@ impl FromStr for TableMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum IngressMode {
+    #[default]
+    Polling,
+    Webhook,
+}
+
+impl IngressMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Polling => "polling",
+            Self::Webhook => "webhook",
+        }
+    }
+}
+
+impl fmt::Display for IngressMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for IngressMode {
+    type Err = AppError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "polling" | "poll" => Ok(Self::Polling),
+            "webhook" | "hook" => Ok(Self::Webhook),
+            other => Err(AppError::Config(format!("invalid ingress mode: {other}"))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum PortAccessMode {
+    #[default]
+    Auto,
+    Private,
+    Public,
+}
+
+impl PortAccessMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Private => "private",
+            Self::Public => "public",
+        }
+    }
+
+    pub fn resolve(self) -> Self {
+        match self {
+            Self::Auto => Self::Private,
+            other => other,
+        }
+    }
+}
+
+impl fmt::Display for PortAccessMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for PortAccessMode {
+    type Err = AppError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "private" => Ok(Self::Private),
+            "public" => Ok(Self::Public),
+            other => Err(AppError::Config(format!(
+                "invalid port access mode: {other}"
+            ))),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct TelegramConfig {
+    pub ingress: IngressMode,
     pub allowed_user_ids: Vec<i64>,
     pub allowed_chat_ids: Vec<i64>,
     pub poll_timeout_secs: u64,
@@ -157,6 +240,7 @@ pub struct TelegramConfig {
 impl Default for TelegramConfig {
     fn default() -> Self {
         Self {
+            ingress: IngressMode::Polling,
             allowed_user_ids: Vec::new(),
             allowed_chat_ids: Vec::new(),
             poll_timeout_secs: 30,
@@ -248,10 +332,85 @@ impl Default for StorageConfig {
     }
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct WebhookConfig {
+    pub listen_addr: String,
+    pub public_url: String,
+    pub port_access: PortAccessMode,
+    pub max_connections: u8,
+    pub max_body_bytes: usize,
+    pub request_timeout_secs: u64,
+    pub max_concurrent_requests: usize,
+    pub rate_limit_rps: u32,
+    pub rate_limit_burst: u32,
+    pub health_check_interval_secs: u64,
+    #[serde(skip)]
+    pub path_secret: Option<SecretString>,
+    #[serde(skip)]
+    pub secret_token: Option<SecretString>,
+}
+
+impl Default for WebhookConfig {
+    fn default() -> Self {
+        Self {
+            listen_addr: "127.0.0.1:8787".to_owned(),
+            public_url: String::new(),
+            port_access: PortAccessMode::Auto,
+            max_connections: 1,
+            max_body_bytes: 1_048_576,
+            request_timeout_secs: 10,
+            max_concurrent_requests: 32,
+            rate_limit_rps: 20,
+            rate_limit_burst: 40,
+            health_check_interval_secs: 600,
+            path_secret: None,
+            secret_token: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct InstaboxConfig {
+    pub activity_lease_enabled: bool,
+    pub api_base_url: String,
+    pub machine_id: String,
+    pub lease_ttl_secs: u64,
+    pub lease_renew_secs: u64,
+    pub idle_grace_secs: u64,
+    pub poll_interval_secs: u64,
+    pub cpu_busy_ticks_per_min: u64,
+    pub max_lease_hours: u64,
+    pub max_run_warning_mins: u64,
+    #[serde(skip)]
+    pub api_key: Option<SecretString>,
+}
+
+impl Default for InstaboxConfig {
+    fn default() -> Self {
+        Self {
+            activity_lease_enabled: false,
+            api_base_url: "https://api.instabox.sh".to_owned(),
+            machine_id: String::new(),
+            lease_ttl_secs: 300,
+            lease_renew_secs: 120,
+            idle_grace_secs: 180,
+            poll_interval_secs: 15,
+            cpu_busy_ticks_per_min: 30,
+            max_lease_hours: 8,
+            max_run_warning_mins: 10,
+            api_key: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
     pub telegram: TelegramConfig,
+    pub webhook: WebhookConfig,
+    pub instabox: InstaboxConfig,
     pub agy: AgyConfig,
     pub rendering: RenderingConfig,
     pub storage: StorageConfig,
@@ -312,6 +471,48 @@ impl AppConfig {
                 cfg.agy.permission_policy = PermissionPolicy::from_str(trimmed)?;
             }
         }
+        if let Ok(ingress) = std::env::var("TELEGRAM_INGRESS") {
+            let trimmed = ingress.trim();
+            if !trimmed.is_empty() {
+                cfg.telegram.ingress = IngressMode::from_str(trimmed)?;
+            }
+        }
+        if let Ok(url) = std::env::var("AGY_TG_WEBHOOK_URL") {
+            let trimmed = url.trim();
+            if !trimmed.is_empty() {
+                cfg.webhook.public_url = trimmed.to_owned();
+            }
+        }
+        if let Ok(path_secret) = std::env::var("AGY_TG_WEBHOOK_PATH_SECRET") {
+            let trimmed = path_secret.trim();
+            if !trimmed.is_empty() {
+                cfg.webhook.path_secret = Some(SecretString::from(trimmed.to_owned()));
+            }
+        }
+        if let Ok(secret) = std::env::var("AGY_TG_WEBHOOK_SECRET") {
+            let trimmed = secret.trim();
+            if !trimmed.is_empty() {
+                cfg.webhook.secret_token = Some(SecretString::from(trimmed.to_owned()));
+            }
+        }
+        if let Ok(key) = std::env::var("INSTABOX_API_KEY") {
+            let trimmed = key.trim();
+            if !trimmed.is_empty() {
+                cfg.instabox.api_key = Some(SecretString::from(trimmed.to_owned()));
+            }
+        }
+        if let Ok(api_url) = std::env::var("INSTABOX_API_URL") {
+            let trimmed = api_url.trim();
+            if !trimmed.is_empty() {
+                cfg.instabox.api_base_url = trimmed.trim_end_matches('/').to_owned();
+            }
+        }
+        if let Ok(mid) = std::env::var("INSTABOX_MACHINE_ID") {
+            let trimmed = mid.trim();
+            if !trimmed.is_empty() {
+                cfg.instabox.machine_id = trimmed.to_owned();
+            }
+        }
         Ok(cfg)
     }
 
@@ -340,9 +541,123 @@ impl AppConfig {
         Ok(token)
     }
 
+    pub fn validate_webhook(&self) -> Result<(), AppError> {
+        if self.telegram.ingress != IngressMode::Webhook {
+            return Ok(());
+        }
+        self.webhook
+            .listen_addr
+            .parse::<std::net::SocketAddr>()
+            .map_err(|e| {
+                AppError::Config(format!(
+                    "invalid webhook.listen_addr '{}': {e}",
+                    self.webhook.listen_addr
+                ))
+            })?;
+        let path_secret = self
+            .webhook
+            .path_secret
+            .as_ref()
+            .map(|s| s.expose_secret())
+            .unwrap_or("");
+        if path_secret.len() < 32
+            || !path_secret
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        {
+            return Err(AppError::Config(
+                "AGY_TG_WEBHOOK_PATH_SECRET must be >=32 chars of [A-Za-z0-9_-] when ingress=webhook"
+                    .to_owned(),
+            ));
+        }
+        let secret_token = self
+            .webhook
+            .secret_token
+            .as_ref()
+            .map(|s| s.expose_secret())
+            .unwrap_or("");
+        if secret_token.len() < 32
+            || secret_token.len() > 256
+            || !secret_token
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        {
+            return Err(AppError::Config(
+                "AGY_TG_WEBHOOK_SECRET must be 32..=256 chars of [A-Za-z0-9_-] when ingress=webhook"
+                    .to_owned(),
+            ));
+        }
+        if self.webhook.max_body_bytes < 1024 {
+            return Err(AppError::Config(
+                "webhook.max_body_bytes must be at least 1024".to_owned(),
+            ));
+        }
+        if !(1..=100).contains(&self.webhook.max_connections) {
+            return Err(AppError::Config(
+                "webhook.max_connections must be in 1..=100".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn validate_instabox(&self) -> Result<(), AppError> {
+        if !self.instabox.activity_lease_enabled {
+            return Ok(());
+        }
+        if !(30..=3600).contains(&self.instabox.lease_ttl_secs) {
+            return Err(AppError::Config(
+                "instabox.lease_ttl_secs must be in 30..=3600".to_owned(),
+            ));
+        }
+        if self.instabox.lease_renew_secs == 0
+            || self.instabox.lease_renew_secs >= self.instabox.lease_ttl_secs
+        {
+            return Err(AppError::Config(
+                "instabox.lease_renew_secs must be in 1..instabox.lease_ttl_secs".to_owned(),
+            ));
+        }
+        if self.instabox.idle_grace_secs == 0 || self.instabox.poll_interval_secs == 0 {
+            return Err(AppError::Config(
+                "instabox.idle_grace_secs and poll_interval_secs must be >= 1".to_owned(),
+            ));
+        }
+        if self.instabox.max_lease_hours == 0 {
+            return Err(AppError::Config(
+                "instabox.max_lease_hours must be >= 1".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn secret_literals(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if let Some(t) = &self.telegram.bot_token {
+            out.push(t.expose_secret().to_owned());
+        }
+        if let Some(s) = &self.webhook.path_secret {
+            out.push(s.expose_secret().to_owned());
+        }
+        if let Some(s) = &self.webhook.secret_token {
+            out.push(s.expose_secret().to_owned());
+        }
+        if let Some(k) = &self.instabox.api_key {
+            out.push(k.expose_secret().to_owned());
+        }
+        if let Some(idx) = self.webhook.public_url.find("_token=") {
+            let tok = &self.webhook.public_url[idx + "_token=".len()..];
+            let end = tok.find('&').unwrap_or(tok.len());
+            if end >= 8 {
+                out.push(tok[..end].to_owned());
+            }
+        }
+        out
+    }
+
     pub fn validate_for_run(&self) -> Result<(), AppError> {
         self.validate_allowlist()?;
         self.require_bot_token()?;
+        self.validate_webhook()?;
+        self.validate_instabox()?;
         if !self.agy.default_cwd.is_dir() {
             return Err(AppError::Config(format!(
                 "agy.default_cwd does not exist: {}",

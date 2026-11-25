@@ -748,6 +748,7 @@ pub async fn handle_bridge_command<T: TelegramApi + 'static>(
                 v.extend(args.split_whitespace());
                 v
             };
+            let _bridge_job = crate::app::state::BridgeJobGuard::acquire(state);
             let (_, stat) = run_host_command(
                 Path::new(&binding.cwd),
                 "git",
@@ -1044,6 +1045,7 @@ pub async fn handle_bridge_command<T: TelegramApi + 'static>(
             let _ = state
                 .storage
                 .record_audit(user_id, chat_id, "direct_shell", &safe_cmd);
+            let _bridge_job = crate::app::state::BridgeJobGuard::acquire(state);
             let (code, output) = run_host_command(
                 Path::new(&binding.cwd),
                 "bash",
@@ -1090,6 +1092,8 @@ pub async fn handle_bridge_command<T: TelegramApi + 'static>(
                 .storage
                 .count_topic_messages(chat_id, thread_key)
                 .unwrap_or(0);
+            let ingress_summary = state.webhook_status.lock().await.format_summary();
+            let lease_summary = state.lease_status.lock().await.format_summary();
             let txt = collect_host_status(
                 &state.acp,
                 &binding,
@@ -1099,6 +1103,8 @@ pub async fn handle_bridge_command<T: TelegramApi + 'static>(
                 auto_del,
                 msg_count,
                 msg_limit,
+                &ingress_summary,
+                &lease_summary,
             )
             .await;
             send_ephemeral_html(
@@ -1121,6 +1127,7 @@ pub async fn handle_bridge_command<T: TelegramApi + 'static>(
                 "plugins" => ("🧩 Installed Plugins", vec!["plugin", "list"]),
                 _ => ("📈 agy Usage / Quota", vec!["-p=/usage"]),
             };
+            let _bridge_job = crate::app::state::BridgeJobGuard::acquire(state);
             let (_, out) = run_host_command(
                 Path::new(&binding.cwd),
                 &agy_bin,
