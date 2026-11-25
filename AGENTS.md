@@ -1,0 +1,1 @@
+.agent/ANTI-SLOP.md

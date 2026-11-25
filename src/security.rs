@@ -37,6 +37,13 @@ impl AccessGuard {
         }
         true
     }
+
+    pub fn is_chat_allowed(&self, chat_id: i64) -> bool {
+        if let Some(chats) = &self.allowed_chats {
+            return chats.contains(&chat_id);
+        }
+        true
+    }
 }
 
 #[derive(Debug, Clone, Default)]

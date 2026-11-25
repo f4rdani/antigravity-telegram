@@ -7,6 +7,7 @@ use crate::app::auth_flow::{
     send_verification_required_card,
 };
 use crate::app::commands::build_bot_commands;
+use crate::app::ephemeral::track_and_prune_message;
 use crate::app::state::{ActiveTurnEntry, EngineState, QueuedPrompt, SessionMeta};
 use crate::error::AppError;
 use crate::markdown::rich::normalize_html_to_rich_html;
@@ -169,7 +170,6 @@ async fn execute_single_turn<T: TelegramApi + 'static>(
             .edit_forum_topic(chat_id, tid, Some(&title), None)
             .await;
         binding.topic_name = Some(title);
-        binding.topic_name_implicit = false;
     }
     state.storage.save_binding(&binding)?;
 
@@ -199,13 +199,15 @@ async fn execute_single_turn<T: TelegramApi + 'static>(
 
     let turn_id = state.next_turn_id.fetch_add(1, Ordering::SeqCst);
     let mut streamer = TurnStreamer::new();
+    let try_draft = !is_group && state.config.telegram.use_rich_drafts;
     let _ = streamer
-        .start_placeholder(
+        .start_streaming(
             state.tg.as_ref(),
             chat_id,
             thread_id,
             item.reply_to,
             turn_id,
+            try_draft,
         )
         .await;
 
@@ -217,6 +219,7 @@ async fn execute_single_turn<T: TelegramApi + 'static>(
             turn_id,
             session_id: session_id.clone(),
             placeholder_msg_id: streamer.placeholder_msg_id,
+            draft_id: streamer.draft_id,
             event_tx: ev_tx,
             cancel_requested: Arc::clone(&cancel_flag),
         },
@@ -237,8 +240,10 @@ async fn execute_single_turn<T: TelegramApi + 'static>(
     let prompt_fut = acp.prompt(&sid_for_prompt, blocks);
     tokio::pin!(prompt_fut);
 
+    let draft_interval =
+        Duration::from_millis(state.config.telegram.draft_edit_interval_ms.max(200));
     let mut typing_tick = interval(Duration::from_secs(4));
-    let mut flush_tick = interval(Duration::from_millis(1000));
+    let mut flush_tick = interval(Duration::from_millis(500));
     let prompt_result: Result<crate::acp::protocol::PromptResult, AppError>;
 
     loop {
@@ -250,7 +255,17 @@ async fn execute_single_turn<T: TelegramApi + 'static>(
             Some(upd) = ev_rx.recv() => {
                 streamer.apply_update(upd);
                 if !state.permissions.has_pending_for_session(&session_id).await {
-                    streamer.flush_if_due(state.tg.as_ref(), chat_id, binding.verbosity, min_edit_interval, turn_id).await;
+                    streamer
+                        .flush_if_due(
+                            state.tg.as_ref(),
+                            chat_id,
+                            thread_id,
+                            binding.verbosity,
+                            min_edit_interval,
+                            draft_interval,
+                            turn_id,
+                        )
+                        .await;
                 }
             }
             _ = typing_tick.tick() => {
@@ -260,7 +275,17 @@ async fn execute_single_turn<T: TelegramApi + 'static>(
             }
             _ = flush_tick.tick() => {
                 if !state.permissions.has_pending_for_session(&session_id).await {
-                    streamer.flush_if_due(state.tg.as_ref(), chat_id, binding.verbosity, min_edit_interval, turn_id).await;
+                    streamer
+                        .flush_if_due(
+                            state.tg.as_ref(),
+                            chat_id,
+                            thread_id,
+                            binding.verbosity,
+                            min_edit_interval,
+                            draft_interval,
+                            turn_id,
+                        )
+                        .await;
                 }
             }
         }
@@ -284,16 +309,21 @@ async fn execute_single_turn<T: TelegramApi + 'static>(
     let had_media = state.take_media_sent(chat_id, thread_key).await;
     if (had_prompt || had_media)
         && let Some(old_pid) = streamer.placeholder_msg_id.take()
-        && state.tg.delete_message(chat_id, old_pid).await.is_err()
     {
-        streamer.placeholder_msg_id = Some(old_pid);
+        if state.tg.delete_message(chat_id, old_pid).await.is_err() {
+            streamer.placeholder_msg_id = Some(old_pid);
+        } else {
+            let _ = state
+                .storage
+                .remove_topic_messages(chat_id, thread_key, &[old_pid]);
+        }
     }
 
-    let (model_lbl, mode_lbl) = {
+    let (model_with_effort, mode_lbl) = {
         let guard = state.sessions.lock().await;
         guard
             .get(&session_id)
-            .map(|m| (m.display_model().to_owned(), m.display_mode().to_owned()))
+            .map(|m| (m.display_model_with_effort(), m.display_mode().to_owned()))
             .unwrap_or_else(|| ("default".to_owned(), "default".to_owned()))
     };
 
@@ -328,6 +358,9 @@ async fn execute_single_turn<T: TelegramApi + 'static>(
         Err(AppError::AuthRequired) => {
             if let Some(mid) = streamer.placeholder_msg_id {
                 let _ = state.tg.delete_message(chat_id, mid).await;
+                let _ = state
+                    .storage
+                    .remove_topic_messages(chat_id, thread_key, &[mid]);
             }
             send_auth_required_card(state, chat_id, thread_id, item.reply_to).await?;
         }
@@ -343,8 +376,8 @@ async fn execute_single_turn<T: TelegramApi + 'static>(
                 "❌ <b>Turn Error:</b>\n<code>{}</code>",
                 escape_html(&clean)
             );
-            if let Some(mid) = streamer.placeholder_msg_id {
-                let _ = state
+            if let Some(mid) = streamer.placeholder_msg_id
+                && state
                     .tg
                     .edit_rich_message(EditRichMessageParams {
                         chat_id,
@@ -352,9 +385,12 @@ async fn execute_single_turn<T: TelegramApi + 'static>(
                         rich_message: InputRichMessage::from_html(normalize_html_to_rich_html(
                             &body,
                         )),
-                        reply_markup: Some(markup),
+                        reply_markup: Some(markup.clone()),
                     })
-                    .await;
+                    .await
+                    .is_ok()
+            {
+                track_and_prune_message(state, chat_id, thread_key, mid, "assistant", false).await;
             } else {
                 send_html(
                     state,
@@ -381,7 +417,7 @@ async fn execute_single_turn<T: TelegramApi + 'static>(
                     item.reply_to,
                     &render_opts,
                     binding.verbosity,
-                    &model_lbl,
+                    &model_with_effort,
                     &mode_lbl,
                     &res.stop_reason,
                     &state.table_cache,
@@ -399,6 +435,9 @@ async fn execute_single_turn<T: TelegramApi + 'static>(
                     &[],
                 );
             }
+            for &mid in &finalized.sent_message_ids {
+                track_and_prune_message(state, chat_id, thread_key, mid, "assistant", false).await;
+            }
         }
     }
 
@@ -411,6 +450,7 @@ pub async fn apply_meta_update<T: TelegramApi + 'static>(
     update: &SessionUpdate,
 ) {
     let mut new_commands = None;
+    let mut info_title_update = None;
     {
         let mut guard = state.sessions.lock().await;
         let meta = guard
@@ -431,7 +471,46 @@ pub async fn apply_meta_update<T: TelegramApi + 'static>(
                 meta.available_commands = commands.clone();
                 new_commands = Some(commands.clone());
             }
+            SessionUpdate::SessionInfoUpdate {
+                title: Some(raw_title),
+            } => {
+                let clean: String = raw_title
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .chars()
+                    .take(128)
+                    .collect();
+                if !clean.is_empty() {
+                    meta.title = clean.clone();
+                    info_title_update = Some(clean);
+                }
+            }
             _ => {}
+        }
+    }
+
+    if let Some(clean_title) = info_title_update {
+        let targets: Vec<(i64, i64)> = {
+            let bmap = state.binding_sessions.lock().await;
+            bmap.iter()
+                .filter(|(_, sid)| sid.as_str() == session_id)
+                .map(|((cid, tk), _)| (*cid, *tk))
+                .collect()
+        };
+        for (cid, tk) in targets {
+            if tk > 0
+                && let Ok(mut binding) = load_binding(state, cid, tk).await
+                && binding.topic_name_implicit
+            {
+                let _ = state
+                    .tg
+                    .edit_forum_topic(cid, tk, Some(&clean_title), None)
+                    .await;
+                binding.topic_name = Some(clean_title.clone());
+                binding.topic_name_implicit = false;
+                let _ = state.storage.save_binding(&binding);
+            }
         }
     }
 
@@ -457,8 +536,9 @@ pub async fn apply_meta_update<T: TelegramApi + 'static>(
     }
 }
 
-fn derive_topic_title(prompt: &str) -> String {
-    let collapsed: String = prompt
+pub fn derive_topic_title(prompt: &str) -> String {
+    let stripped = strip_ingress_prefixes(prompt);
+    let collapsed: String = stripped
         .trim()
         .trim_start_matches('/')
         .split_whitespace()
@@ -469,5 +549,41 @@ fn derive_topic_title(prompt: &str) -> String {
         "Chat".to_owned()
     } else {
         clipped.trim().to_owned()
+    }
+}
+
+fn strip_ingress_prefixes(mut s: &str) -> &str {
+    loop {
+        let trimmed = s.trim_start();
+        let lower = trimmed.to_ascii_lowercase();
+        let is_meta = [
+            "[replying to",
+            "[forwarded ",
+            "[external reply",
+            "[quoted text:",
+            "[referenced message",
+            "[user edited message",
+            "[attached ",
+            "[compacted ",
+        ]
+        .iter()
+        .any(|p| lower.starts_with(p));
+        if !is_meta {
+            return trimmed;
+        }
+        let mut consumed = None;
+        let mut offset = 0usize;
+        for line in trimmed.split_inclusive('\n') {
+            offset += line.len();
+            let line_trim = line.trim_end_matches(['\r', '\n', ' ']);
+            if line_trim.ends_with(']') {
+                consumed = Some(offset);
+                break;
+            }
+        }
+        match consumed {
+            Some(end) => s = &trimmed[end..],
+            None => return "",
+        }
     }
 }

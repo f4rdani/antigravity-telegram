@@ -347,6 +347,8 @@ pub struct Message {
     #[serde(default)]
     pub rich_message: Option<Value>,
     #[serde(default)]
+    pub reply_markup: Option<InlineKeyboardMarkup>,
+    #[serde(default)]
     pub text: Option<String>,
     #[serde(default)]
     pub caption: Option<String>,
@@ -464,6 +466,14 @@ pub struct MessageReactionUpdated {
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct MessageGenerationStopped {
+    pub chat: Chat,
+    #[serde(default)]
+    pub message_thread_id: Option<i64>,
+    pub draft_id: i64,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct Update {
     pub update_id: i64,
     #[serde(default)]
@@ -474,6 +484,8 @@ pub struct Update {
     pub callback_query: Option<CallbackQuery>,
     #[serde(default)]
     pub message_reaction: Option<MessageReactionUpdated>,
+    #[serde(default)]
+    pub stopped_message_generation: Option<MessageGenerationStopped>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -631,6 +643,19 @@ pub struct EditRichMessageParams {
     pub rich_message: InputRichMessage,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reply_markup: Option<InlineKeyboardMarkup>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct SendRichMessageDraftParams {
+    pub chat_id: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message_thread_id: Option<i64>,
+    pub draft_id: i64,
+    pub rich_message: InputRichMessage,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub can_stop: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub keep_on_stop: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]

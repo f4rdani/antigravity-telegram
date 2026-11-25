@@ -12,7 +12,7 @@ use crate::markdown::{
 use crate::telegram::api::TelegramApi;
 use crate::telegram::types::{
     EditRichMessageParams, InlineKeyboardButton, InlineKeyboardMarkup, InputRichMessage,
-    ReplyParameters, SendRichMessageParams,
+    ReplyParameters, SendRichMessageDraftParams, SendRichMessageParams,
 };
 use lru::LruCache;
 use serde_json::Value;
@@ -34,6 +34,7 @@ pub struct ToolState {
 pub struct FinalizedTurn {
     pub plain_summary: String,
     pub primary_message_id: Option<i64>,
+    pub sent_message_ids: Vec<i64>,
     pub captured_tables: Vec<CapturedTable>,
 }
 
@@ -45,6 +46,9 @@ pub struct TurnStreamer {
     pub usage: Option<(u64, u64)>,
     pub started_at: Instant,
     pub placeholder_msg_id: Option<i64>,
+    pub using_draft: bool,
+    pub draft_id: Option<i64>,
+    last_draft_at: Option<Instant>,
     last_edit_at: Option<Instant>,
     last_hash: u64,
     cooldown_until: Option<Instant>,
@@ -60,6 +64,9 @@ impl TurnStreamer {
             usage: None,
             started_at: Instant::now(),
             placeholder_msg_id: None,
+            using_draft: false,
+            draft_id: None,
+            last_draft_at: None,
             last_edit_at: None,
             last_hash: 0,
             cooldown_until: None,
@@ -90,6 +97,43 @@ impl TurnStreamer {
             .await?;
         self.placeholder_msg_id = Some(msg.message_id);
         Ok(())
+    }
+
+    pub async fn start_streaming(
+        &mut self,
+        tg: &dyn TelegramApi,
+        chat_id: i64,
+        thread_id: Option<i64>,
+        reply_to: Option<i64>,
+        turn_id: u64,
+        try_draft: bool,
+    ) -> Result<(), AppError> {
+        if try_draft {
+            let did = i64::try_from(turn_id).unwrap_or(1).max(1);
+            let draft_res = tg
+                .send_rich_message_draft(SendRichMessageDraftParams {
+                    chat_id,
+                    message_thread_id: thread_id,
+                    draft_id: did,
+                    rich_message: InputRichMessage::from_html(
+                        "<tg-thinking>Thinking…</tg-thinking>",
+                    ),
+                    can_stop: Some(true),
+                    keep_on_stop: Some(false),
+                })
+                .await;
+            if draft_res.is_ok() {
+                self.using_draft = true;
+                self.draft_id = Some(did);
+                self.last_draft_at = Some(Instant::now());
+                self.placeholder_msg_id = None;
+                return Ok(());
+            }
+        }
+        self.using_draft = false;
+        self.draft_id = None;
+        self.start_placeholder(tg, chat_id, thread_id, reply_to, turn_id)
+            .await
     }
 
     pub fn apply_update(&mut self, update: SessionUpdate) {
@@ -156,21 +200,74 @@ impl TurnStreamer {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn flush_if_due(
         &mut self,
         tg: &dyn TelegramApi,
         chat_id: i64,
+        thread_id: Option<i64>,
         verbosity: Verbosity,
         min_interval: Duration,
+        draft_interval: Duration,
         turn_id: u64,
     ) {
-        let Some(msg_id) = self.placeholder_msg_id else {
-            return;
-        };
         let now = Instant::now();
         if self.cooldown_until.is_some_and(|u| now < u) {
             return;
         }
+        if self.using_draft
+            && let Some(did) = self.draft_id
+        {
+            let (due, stale_keepalive) = match self.last_draft_at {
+                None => (
+                    now.duration_since(self.started_at) >= Duration::from_millis(200),
+                    false,
+                ),
+                Some(prev) => {
+                    let elapsed = now.duration_since(prev);
+                    (
+                        elapsed >= draft_interval,
+                        elapsed >= Duration::from_secs(20),
+                    )
+                }
+            };
+            if !due {
+                return;
+            }
+            let preview = self.build_live_preview_html(verbosity, true);
+            let h = hash_str(&preview);
+            if h == self.last_hash && !stale_keepalive {
+                return;
+            }
+            let prev_hash = self.last_hash;
+            self.last_hash = h;
+            let res = tg
+                .send_rich_message_draft(SendRichMessageDraftParams {
+                    chat_id,
+                    message_thread_id: thread_id,
+                    draft_id: did,
+                    rich_message: InputRichMessage::from_html(preview),
+                    can_stop: Some(true),
+                    keep_on_stop: Some(false),
+                })
+                .await;
+            self.last_draft_at = Some(Instant::now());
+            if let Err(AppError::TelegramApi {
+                status: 429,
+                retry_after,
+                ..
+            }) = res
+            {
+                self.last_hash = prev_hash;
+                let wait_secs = retry_after.unwrap_or(5).max(1);
+                self.cooldown_until = Some(Instant::now() + Duration::from_secs(wait_secs));
+            }
+            return;
+        }
+
+        let Some(msg_id) = self.placeholder_msg_id else {
+            return;
+        };
         let due = match self.last_edit_at {
             None => now.duration_since(self.started_at) >= Duration::from_millis(350),
             Some(prev) => now.duration_since(prev) >= min_interval,
@@ -179,7 +276,7 @@ impl TurnStreamer {
             return;
         }
 
-        let preview = self.build_live_preview_html(verbosity);
+        let preview = self.build_live_preview_html(verbosity, false);
         let h = hash_str(&preview);
         if h == self.last_hash {
             return;
@@ -208,7 +305,7 @@ impl TurnStreamer {
         }
     }
 
-    fn build_live_preview_html(&self, verbosity: Verbosity) -> String {
+    fn build_live_preview_html(&self, verbosity: Verbosity, is_draft: bool) -> String {
         let mut parts = Vec::new();
 
         if verbosity != Verbosity::Low && !self.thought_text.trim().is_empty() {
@@ -257,11 +354,19 @@ impl TurnStreamer {
             if let Some(last) = rendered.html_chunks.last() {
                 parts.push(last.clone());
             }
-        } else if parts.is_empty() {
+        } else if parts.is_empty() && !is_draft {
             parts.push("<p>⏳ <b>Thinking…</b></p>".to_owned());
         }
 
-        parts.push("<p><i>⏳ Streaming…</i></p>".to_owned());
+        if is_draft {
+            if self.answer_text.trim().is_empty() {
+                parts.push("<tg-thinking>Thinking…</tg-thinking>".to_owned());
+            } else {
+                parts.push("<tg-thinking>Generating…</tg-thinking>".to_owned());
+            }
+        } else {
+            parts.push("<p><i>⏳ Streaming…</i></p>".to_owned());
+        }
         let mut blocks = Vec::new();
         for p in parts {
             blocks.extend(normalize_html_to_rich_blocks(&p));
@@ -281,7 +386,7 @@ impl TurnStreamer {
         reply_to: Option<i64>,
         render_opts: &RenderOptions,
         verbosity: Verbosity,
-        model_label: &str,
+        model_with_effort: &str,
         mode_label: &str,
         stop_reason: &str,
         table_cache: &Arc<Mutex<LruCache<String, CapturedTable>>>,
@@ -353,11 +458,25 @@ impl TurnStreamer {
         } else {
             "✓"
         };
-        let ctx_part = match self.usage {
+        let (ctx_part, high_ctx) = match self.usage {
             Some((used, size)) if size > 0 => {
-                format!(" · {}/{} ctx", format_tokens(used), format_tokens(size))
+                let is_high = used.saturating_mul(100) / size >= 80;
+                let warn_suffix = if is_high {
+                    " · ⚠️ high ctx (/compact)"
+                } else {
+                    ""
+                };
+                (
+                    format!(
+                        " · {}/{} ctx{}",
+                        format_tokens(used),
+                        format_tokens(size),
+                        warn_suffix
+                    ),
+                    is_high,
+                )
             }
-            _ => String::new(),
+            _ => (String::new(), false),
         };
         let tool_part = if verbosity == Verbosity::Low && !self.tools.is_empty() {
             format!(" · {} tools", self.tools.len())
@@ -366,7 +485,7 @@ impl TurnStreamer {
         };
         let footer = format!(
             "<footer>{status_icon} {elapsed:.1}s{ctx_part}{tool_part} · {} · {}</footer>",
-            escape_html(model_label),
+            escape_html(model_with_effort),
             escape_html(mode_label)
         );
         all_blocks.push(footer);
@@ -385,7 +504,8 @@ impl TurnStreamer {
             }
         }
 
-        let table_markup = if enable_png_button
+        let mut tail_rows = Vec::new();
+        if enable_png_button
             && !render_opts.table_mode.uses_rich_tables()
             && render_opts.table_mode != TableMode::Image
             && !captured_tables.is_empty()
@@ -403,11 +523,20 @@ impl TurnStreamer {
                     InlineKeyboardButton::callback(label, format!("cb:tbl:{}", t.id))
                 })
                 .collect();
-            Some(InlineKeyboardMarkup {
-                inline_keyboard: vec![buttons],
-            })
-        } else {
+            tail_rows.push(buttons);
+        }
+        if high_ctx {
+            tail_rows.push(vec![InlineKeyboardButton::callback(
+                "🗜 Compact Context",
+                "cb:compact",
+            )]);
+        }
+        let tail_markup = if tail_rows.is_empty() {
             None
+        } else {
+            Some(InlineKeyboardMarkup {
+                inline_keyboard: tail_rows,
+            })
         };
 
         let reply_parameters = reply_to.map(|message_id| ReplyParameters {
@@ -416,10 +545,11 @@ impl TurnStreamer {
         });
         let last_idx = chunks.len() - 1;
         let mut primary_message_id = self.placeholder_msg_id;
+        let mut sent_message_ids = Vec::new();
 
         for (idx, chunk) in chunks.into_iter().enumerate() {
             let markup = if idx == last_idx {
-                table_markup.clone()
+                tail_markup.clone()
             } else {
                 None
             };
@@ -435,6 +565,7 @@ impl TurnStreamer {
                     })
                     .await;
                 if edit_res.is_ok() {
+                    sent_message_ids.push(msg_id);
                     continue;
                 }
             }
@@ -450,6 +581,7 @@ impl TurnStreamer {
             if idx == 0 {
                 primary_message_id = Some(sent.message_id);
             }
+            sent_message_ids.push(sent.message_id);
         }
 
         #[cfg(feature = "table-image")]
@@ -458,7 +590,7 @@ impl TurnStreamer {
                 if let Ok(png) = crate::markdown::table_image::render_table_png(t) {
                     let fname = format!("table_{}.png", i + 1);
                     let cap = format!("🖼 Table #{}", i + 1);
-                    let _ = tg
+                    if let Ok(photo_msg) = tg
                         .send_photo(
                             chat_id,
                             thread_id,
@@ -468,7 +600,10 @@ impl TurnStreamer {
                             Some(&cap),
                             None,
                         )
-                        .await;
+                        .await
+                    {
+                        sent_message_ids.push(photo_msg.message_id);
+                    }
                 }
             }
         }
@@ -476,6 +611,7 @@ impl TurnStreamer {
         Ok(FinalizedTurn {
             plain_summary: answer_trimmed.to_owned(),
             primary_message_id,
+            sent_message_ids,
             captured_tables,
         })
     }

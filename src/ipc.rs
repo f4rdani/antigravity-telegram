@@ -505,6 +505,15 @@ pub async fn process_ipc_request<T: TelegramApi + 'static>(
                             size
                         ),
                     );
+                    crate::app::ephemeral::track_and_prune_message(
+                        state,
+                        req.chat_id,
+                        thread_key,
+                        mid,
+                        "assistant",
+                        false,
+                    )
+                    .await;
                     state.mark_media_sent(req.chat_id, thread_key).await;
                     IpcResponse {
                         ok: true,
@@ -592,6 +601,17 @@ pub async fn process_ipc_request<T: TelegramApi + 'static>(
                         "agent_send_media_group",
                         &format!("{} files ({} bytes)", ids.len(), total_bytes),
                     );
+                    for &mid in &ids {
+                        crate::app::ephemeral::track_and_prune_message(
+                            state,
+                            req.chat_id,
+                            thread_key,
+                            mid,
+                            "assistant",
+                            false,
+                        )
+                        .await;
+                    }
                     state.mark_media_sent(req.chat_id, thread_key).await;
                     IpcResponse {
                         ok: true,

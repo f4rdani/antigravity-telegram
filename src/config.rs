@@ -144,6 +144,11 @@ pub struct TelegramConfig {
     pub enable_private_topics: bool,
     pub allow_user_create_topics: bool,
     pub enable_topic_sidebar: bool,
+    pub auto_delete_secs: u64,
+    pub auto_delete_user_commands: bool,
+    pub max_messages_per_topic: usize,
+    pub use_rich_drafts: bool,
+    pub draft_edit_interval_ms: u64,
     pub api_base_url: String,
     #[serde(skip)]
     pub bot_token: Option<SecretString>,
@@ -162,6 +167,11 @@ impl Default for TelegramConfig {
             enable_private_topics: true,
             allow_user_create_topics: true,
             enable_topic_sidebar: true,
+            auto_delete_secs: 10,
+            auto_delete_user_commands: true,
+            max_messages_per_topic: 100,
+            use_rich_drafts: true,
+            draft_edit_interval_ms: 650,
             api_base_url: "https://api.telegram.org".to_owned(),
             bot_token: None,
         }

@@ -46,11 +46,14 @@ pub fn build_bot_commands(dynamic: &[SlashCommandInfo]) -> Vec<BotCommand> {
     let core = [
         ("start", "Start & show remote status"),
         ("help", "Show all 1:1 agy commands"),
+        ("settings", "Unified settings control panel"),
+        ("topics", "Manage project topics & message caps"),
         ("project", "Create or switch project topic"),
         ("rename", "Rename current project topic"),
         ("deltopic", "Delete current project topic"),
         ("new", "Start a new agy session (/new [path])"),
         ("resume", "Resume an existing agy session"),
+        ("compact", "Compact active session context"),
         ("model", "Switch active model"),
         ("effort", "Switch thinking effort level"),
         ("mode", "Switch mode (default/accept-edits/auto/plan)"),
@@ -62,6 +65,11 @@ pub fn build_bot_commands(dynamic: &[SlashCommandInfo]) -> Vec<BotCommand> {
         ("verbose", "Detail level: low | medium | high"),
         ("table", "Table mode: rich | auto | box | cards | image"),
         ("permissions", "Policy: auto | interactive | full"),
+        (
+            "autodelete",
+            "Auto-delete settings/info cards (secs or off)",
+        ),
+        ("msglimit", "Per-topic max message limit (default 100)"),
         ("file", "Send a host file or media to Telegram"),
         ("shell", "Run shell command directly on host"),
         ("status", "Show host, ACP, and session diagnostics"),
@@ -104,7 +112,7 @@ pub fn build_bot_commands(dynamic: &[SlashCommandInfo]) -> Vec<BotCommand> {
 
 pub fn render_help_html(dynamic: &[SlashCommandInfo]) -> String {
     let mut out = String::from(
-        "<h3>🤖 agy-tg — Antigravity CLI 1:1 Remote</h3>        <p><b>Projects &amp; Topics (Sidebar)</b><br/>        • <code>/project &lt;name_or_path&gt;</code> — Create project topic &amp; bind workspace<br/>        • <code>/rename &lt;name&gt;</code> — Rename current topic<br/>        • <code>/deltopic</code> — Delete current project topic</p>        <p><b>Session &amp; Controls</b><br/>        • <code>/new [path]</code> — New session (optional dir)<br/>        • <code>/resume</code> — Browse &amp; resume saved sessions<br/>        • <code>/model</code> · <code>/effort</code> · <code>/mode</code> — Live switchers<br/>        • <code>/stop</code> — Interrupt current turn (or react 🛑)<br/>        • <code>/context</code> — Live token window bar</p>        <p><b>Workspace &amp; Host Tools</b><br/>        • <code>/cwd [path]</code> · <code>/adddir &lt;path&gt;</code><br/>        • <code>/diff [args]</code> — Git diff &amp; patch export<br/>        • <code>/file [--photo|--video|--audio|--voice|--animation] &lt;path&gt;</code> — Send file to Telegram<br/>        • <code>/shell &lt;cmd&gt;</code> or <code>!&lt;cmd&gt;</code> — Direct bash</p>        <p><b>Rendering, Auth &amp; Security</b><br/>        • <code>/verbose [low|medium|high]</code><br/>        • <code>/table [rich|auto|box|cards|image]</code><br/>        • <code>/permissions [auto|interactive|full]</code><br/>        • <code>/login</code> · <code>/logout</code> · <code>/status</code> · <code>/mcp</code> · <code>/plugins</code> · <code>/usage</code></p>",
+        "<h3>🤖 agy-tg — Antigravity CLI 1:1 Remote</h3>        <p><b>Projects &amp; Topics (Sidebar)</b><br/>        • <code>/project &lt;name_or_path&gt;</code> — Create project topic &amp; bind workspace<br/>        • <code>/rename [name]</code> — Rename topic (or interactive)<br/>        • <code>/topics</code> — List topics &amp; message counts<br/>        • <code>/deltopic</code> — Delete current project topic</p>        <p><b>Session &amp; Controls</b><br/>        • <code>/new [path]</code> — New session (optional dir)<br/>        • <code>/resume</code> — Browse &amp; resume saved sessions<br/>        • <code>/settings</code> — Unified control panel<br/>        • <code>/model</code> · <code>/effort</code> · <code>/mode</code> · <code>/compact</code><br/>        • <code>/stop</code> — Interrupt current turn (or react 🛑)<br/>        • <code>/context</code> — Live token window bar</p>        <p><b>Workspace &amp; Host Tools</b><br/>        • <code>/cwd [path]</code> · <code>/adddir &lt;path&gt;</code><br/>        • <code>/diff [args]</code> — Git diff &amp; patch export<br/>        • <code>/file [--photo|--video|--audio|--voice|--animation] &lt;path&gt;</code> — Send file to Telegram<br/>        • <code>/shell &lt;cmd&gt;</code> or <code>!&lt;cmd&gt;</code> — Direct bash</p>        <p><b>Rendering, Auth &amp; Security</b><br/>        • <code>/verbose [low|medium|high]</code><br/>        • <code>/table [rich|auto|box|cards|image]</code><br/>        • <code>/permissions [auto|interactive|full]</code><br/>        • <code>/autodelete [off|secs]</code> · <code>/msglimit [off|count]</code><br/>        • <code>/login</code> · <code>/logout</code> · <code>/status</code> · <code>/mcp</code> · <code>/plugins</code> · <code>/usage</code></p>",
     );
     if !dynamic.is_empty() {
         let names: Vec<String> = dynamic
@@ -238,11 +246,16 @@ pub async fn run_host_command(
     Ok((code, redactor.redact(&combined)))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn collect_host_status(
     acp: &AcpClient,
     binding: &BindingRecord,
     model_label: &str,
+    effort_label: Option<&str>,
     mode_label: &str,
+    auto_delete_secs: u64,
+    msg_count: usize,
+    msg_limit: usize,
 ) -> String {
     let alive = acp.is_alive().await;
     let info = acp.agent_info().await;
@@ -276,14 +289,31 @@ pub async fn collect_host_status(
         None => "🔴 Disconnected (auto-reconnects)".to_owned(),
     };
 
+    let eff_str = effort_label
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("default");
+    let del_str = if auto_delete_secs == 0 {
+        "off".to_owned()
+    } else {
+        format!("{auto_delete_secs}s")
+    };
+    let cap_str = if msg_limit == 0 {
+        format!("{msg_count}/∞")
+    } else {
+        format!("{msg_count}/{msg_limit}")
+    };
     format!(
-        "<h3>🖥 Host &amp; ACP Status</h3>        <table bordered striped>        <tr><th>Component</th><th>Value</th></tr>        <tr><td><b>ACP</b></td><td>{}</td></tr>        <tr><td><b>Session</b></td><td><code>{}</code></td></tr>        <tr><td><b>CWD</b></td><td><code>{}</code></td></tr>        <tr><td><b>Model</b></td><td><code>{}</code></td></tr>        <tr><td><b>Mode / Policy</b></td><td><code>{}</code> · <code>{}</code></td></tr>        <tr><td><b>Render</b></td><td>verbose=<code>{}</code> · table=<code>{}</code></td></tr>        <tr><td><b>Load</b></td><td><code>{}</code></td></tr>        <tr><td><b>Memory</b></td><td><code>{}</code></td></tr>        <tr><td><b>Disk /data</b></td><td><code>{}</code></td></tr>        </table>",
+        "<h3>🖥 Host &amp; ACP Status</h3>        <table bordered striped>        <tr><th>Component</th><th>Value</th></tr>        <tr><td><b>ACP</b></td><td>{}</td></tr>        <tr><td><b>Session</b></td><td><code>{}</code></td></tr>        <tr><td><b>CWD</b></td><td><code>{}</code></td></tr>        <tr><td><b>Model</b></td><td><code>{}</code></td></tr>        <tr><td><b>Effort</b></td><td><code>{}</code></td></tr>        <tr><td><b>Mode / Policy</b></td><td><code>{}</code> · <code>{}</code></td></tr>        <tr><td><b>Cleanup</b></td><td>auto-delete=<code>{}</code> · msgs=<code>{}</code></td></tr>        <tr><td><b>Render</b></td><td>verbose=<code>{}</code> · table=<code>{}</code></td></tr>        <tr><td><b>Load</b></td><td><code>{}</code></td></tr>        <tr><td><b>Memory</b></td><td><code>{}</code></td></tr>        <tr><td><b>Disk /data</b></td><td><code>{}</code></td></tr>        </table>",
         escape_html(&acp_str),
         escape_html(binding.session_id.as_deref().unwrap_or("none")),
         escape_html(&binding.cwd),
         escape_html(model_label),
+        escape_html(eff_str),
         escape_html(mode_label),
         escape_html(binding.permission_policy.as_str()),
+        escape_html(&del_str),
+        escape_html(&cap_str),
         escape_html(binding.verbosity.as_str()),
         escape_html(binding.table_mode.as_str()),
         escape_html(&load),
@@ -393,7 +423,7 @@ pub fn format_usage_html(raw: &str) -> String {
 }
 
 fn render_usage_bar(pct: f64) -> String {
-    let width = 16usize;
+    let width = 10usize;
     let filled = ((pct / 100.0) * width as f64)
         .round()
         .clamp(0.0, width as f64) as usize;

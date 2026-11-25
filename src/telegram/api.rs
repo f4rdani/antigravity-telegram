@@ -38,6 +38,30 @@ pub trait TelegramApi: Send + Sync {
         self.edit_rich_message(params).await
     }
     async fn delete_message(&self, chat_id: i64, message_id: i64) -> Result<(), AppError>;
+    async fn edit_message_reply_markup(
+        &self,
+        _chat_id: i64,
+        _message_id: i64,
+        _reply_markup: Option<InlineKeyboardMarkup>,
+    ) -> Result<(), AppError> {
+        Ok(())
+    }
+    async fn delete_messages(&self, chat_id: i64, message_ids: &[i64]) -> Result<(), AppError> {
+        for &mid in message_ids {
+            if mid > 0 {
+                let _ = self.delete_message(chat_id, mid).await;
+            }
+        }
+        Ok(())
+    }
+    async fn send_rich_message_draft(
+        &self,
+        _params: SendRichMessageDraftParams,
+    ) -> Result<(), AppError> {
+        Err(AppError::Config(
+            "sendRichMessageDraft unsupported".to_owned(),
+        ))
+    }
     async fn create_forum_topic(
         &self,
         chat_id: i64,
@@ -471,7 +495,7 @@ impl TelegramApi for ReqwestTelegramApi {
         let body = json!({
             "offset": offset,
             "timeout": timeout_secs,
-            "allowed_updates": ["message", "edited_message", "callback_query", "message_reaction"]
+            "allowed_updates": ["message", "edited_message", "callback_query", "message_reaction", "stopped_message_generation"]
         });
         let url = self.endpoint("getUpdates");
         let resp = self
@@ -582,6 +606,85 @@ impl TelegramApi for ReqwestTelegramApi {
             )
             .await?;
         Ok(())
+    }
+
+    async fn edit_message_reply_markup(
+        &self,
+        chat_id: i64,
+        message_id: i64,
+        reply_markup: Option<InlineKeyboardMarkup>,
+    ) -> Result<(), AppError> {
+        let markup = reply_markup.unwrap_or_default();
+        let body = json!({
+            "chat_id": chat_id,
+            "message_id": message_id,
+            "reply_markup": markup
+        });
+        let _ = self
+            .post_json_with_retry::<_, serde_json::Value>(
+                "editMessageReplyMarkup",
+                &body,
+                Some(chat_id),
+                1,
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn delete_messages(&self, chat_id: i64, message_ids: &[i64]) -> Result<(), AppError> {
+        let clean: Vec<i64> = message_ids.iter().copied().filter(|&id| id > 0).collect();
+        if clean.is_empty() {
+            return Ok(());
+        }
+        for chunk in clean.chunks(100) {
+            self.wait_chat_backoff(chat_id).await;
+            self.pace_chat(chat_id).await;
+            let _: bool = self
+                .post_json_with_retry(
+                    "deleteMessages",
+                    &json!({ "chat_id": chat_id, "message_ids": chunk }),
+                    Some(chat_id),
+                    1,
+                )
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn send_rich_message_draft(
+        &self,
+        params: SendRichMessageDraftParams,
+    ) -> Result<(), AppError> {
+        let cid = params.chat_id;
+        if let Some(rem) = self.chat_backoff_remaining(cid).await {
+            return Err(AppError::TelegramApi {
+                status: 429,
+                description: "Too Many Requests: active chat backoff".to_owned(),
+                retry_after: Some(rem.as_secs().max(1)),
+            });
+        }
+        self.pace_chat(cid).await;
+        match self
+            .post_json_with_retry::<_, bool>("sendRichMessageDraft", &params, Some(cid), 0)
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(AppError::TelegramApi {
+                status: 400,
+                ref description,
+                ..
+            }) if is_rich_parse_error(description) => {
+                let mut plain = params;
+                if let Some(raw_html) = plain.rich_message.html.as_deref() {
+                    plain.rich_message.html = Some(plain_rich_fallback_html(raw_html));
+                }
+                let _: bool = self
+                    .post_json_with_retry("sendRichMessageDraft", &plain, Some(cid), 0)
+                    .await?;
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
     }
 
     async fn create_forum_topic(

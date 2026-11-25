@@ -1433,6 +1433,7 @@ fn match_block_open_tag(raw_tag: &str) -> Option<&'static str> {
         "details" => Some("details"),
         "footer" => Some("footer"),
         "tg-math-block" => Some("tg-math-block"),
+        "tg-thinking" => Some("tg-thinking"),
         "hr" => Some("hr"),
         _ => None,
     }

@@ -93,6 +93,22 @@ enum RecordedAction {
         text: Option<String>,
     },
     SetCommands(Vec<BotCommand>),
+    EditReplyMarkup {
+        chat_id: i64,
+        message_id: i64,
+        markup: Option<InlineKeyboardMarkup>,
+    },
+    DeleteMessages {
+        chat_id: i64,
+        message_ids: Vec<i64>,
+    },
+    SendDraft {
+        chat_id: i64,
+        thread_id: Option<i64>,
+        draft_id: i64,
+        text: String,
+        can_stop: bool,
+    },
 }
 
 struct MockTelegramApi {
@@ -102,6 +118,8 @@ struct MockTelegramApi {
     next_topic_id: AtomicI64,
     panic_next_thinking: AtomicBool,
     fail_next_photo_400: AtomicBool,
+    fail_drafts: AtomicBool,
+    fail_delete_messages: AtomicBool,
 }
 
 impl MockTelegramApi {
@@ -113,6 +131,8 @@ impl MockTelegramApi {
             next_topic_id: AtomicI64::new(900),
             panic_next_thinking: AtomicBool::new(false),
             fail_next_photo_400: AtomicBool::new(false),
+            fail_drafts: AtomicBool::new(false),
+            fail_delete_messages: AtomicBool::new(false),
         }
     }
 
@@ -199,6 +219,7 @@ impl TelegramApi for MockTelegramApi {
                 ..Default::default()
             },
             rich_message: Some(serde_json::json!({ "html": html })),
+            reply_markup: params.reply_markup,
             text: Some(html),
             ..Default::default()
         })
@@ -228,6 +249,7 @@ impl TelegramApi for MockTelegramApi {
                 ..Default::default()
             },
             rich_message: Some(serde_json::json!({ "html": html })),
+            reply_markup: params.reply_markup,
             text: Some(html),
             ..Default::default()
         }))
@@ -241,6 +263,68 @@ impl TelegramApi for MockTelegramApi {
                 chat_id,
                 message_id,
             });
+        Ok(())
+    }
+
+    async fn edit_message_reply_markup(
+        &self,
+        chat_id: i64,
+        message_id: i64,
+        reply_markup: Option<InlineKeyboardMarkup>,
+    ) -> Result<(), AppError> {
+        self.actions
+            .lock()
+            .await
+            .push(RecordedAction::EditReplyMarkup {
+                chat_id,
+                message_id,
+                markup: reply_markup,
+            });
+        Ok(())
+    }
+
+    async fn delete_messages(&self, chat_id: i64, message_ids: &[i64]) -> Result<(), AppError> {
+        if self.fail_delete_messages.load(Ordering::SeqCst) {
+            return Err(AppError::TelegramApi {
+                status: 400,
+                description: "simulated batch delete failure".to_owned(),
+                retry_after: None,
+            });
+        }
+        self.actions
+            .lock()
+            .await
+            .push(RecordedAction::DeleteMessages {
+                chat_id,
+                message_ids: message_ids.to_vec(),
+            });
+        Ok(())
+    }
+
+    async fn send_rich_message_draft(
+        &self,
+        params: SendRichMessageDraftParams,
+    ) -> Result<(), AppError> {
+        if self.fail_drafts.load(Ordering::SeqCst) {
+            return Err(AppError::TelegramApi {
+                status: 400,
+                description: "simulated draft unsupported".to_owned(),
+                retry_after: None,
+            });
+        }
+        let html = params
+            .rich_message
+            .html
+            .clone()
+            .or(params.rich_message.markdown.clone())
+            .unwrap_or_default();
+        self.actions.lock().await.push(RecordedAction::SendDraft {
+            chat_id: params.chat_id,
+            thread_id: params.message_thread_id,
+            draft_id: params.draft_id,
+            text: html,
+            can_stop: params.can_stop.unwrap_or(false),
+        });
         Ok(())
     }
 
@@ -544,6 +628,18 @@ impl Drop for TestEnv {
 }
 
 async fn setup_test_env(name: &str, authed: bool, verified: bool) -> TestEnv {
+    setup_test_env_with(name, authed, verified, |cfg| {
+        cfg.telegram.use_rich_drafts = false;
+        cfg.telegram.auto_delete_secs = 0;
+        cfg.telegram.max_messages_per_topic = 0;
+    })
+    .await
+}
+
+async fn setup_test_env_with<F>(name: &str, authed: bool, verified: bool, customize: F) -> TestEnv
+where
+    F: FnOnce(&mut AppConfig),
+{
     let dir = std::env::temp_dir().join(format!("agy_tg_e2e_{}_{}", name, std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
@@ -680,7 +776,12 @@ def run_prompt(mid, params):
         send({{"jsonrpc":"2.0","id":mid,"result":{{"stopReason":"end_turn"}}}})
         return
 
-    send({{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":sid,"update":{{"sessionUpdate":"usage_update","used":128,"size":1048576}}}}}})
+    if "emit_title" in joined:
+        send({{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":sid,"update":{{"sessionUpdate":"session_info_update","title":"Auth Redirect Fix"}}}}}})
+    if "high_ctx" in joined:
+        send({{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":sid,"update":{{"sessionUpdate":"usage_update","used":900000,"size":1000000}}}}}})
+    else:
+        send({{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":sid,"update":{{"sessionUpdate":"usage_update","used":128,"size":1048576}}}}}})
     reply = f"OK | text={{joined}} | images={{images}} | resources={{resources}} | skip_perms={{skip_perms}}"
     send({{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":sid,"update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":reply}}}}}}}})
     send({{"jsonrpc":"2.0","id":mid,"result":{{"stopReason":"end_turn"}}}})
@@ -738,7 +839,7 @@ for line in sys.stdin:
     perms.set_mode(0o755);
     fs::set_permissions(&mock_bin, perms).unwrap();
 
-    let cfg = AppConfig {
+    let mut cfg = AppConfig {
         telegram: TelegramConfig {
             allowed_user_ids: vec![111],
             dm_edit_interval_ms: 50,
@@ -763,6 +864,7 @@ for line in sys.stdin:
             ..Default::default()
         },
     };
+    customize(&mut cfg);
 
     let redactor = Arc::new(SecretRedactor::default());
     let guard = AccessGuard::from_config(&cfg.telegram).unwrap();
@@ -1904,7 +2006,8 @@ fn e2e_regression_usage_html_tsv_and_fallback() {
     let html = agy_tg::app::commands::format_usage_html(tsv);
     assert!(html.contains("<b>Gemini Models</b>"));
     assert!(html.contains("<b>Claude Models</b>"));
-    assert!(html.contains("███████████████░"));
+    assert!(html.contains("<code>[██████████]</code> <b>95%</b>"));
+    assert!(html.contains("<code>[█████░░░░░]</code> <b>50%</b>"));
     assert!(html.contains("<b>95%</b>"));
     assert!(html.contains("2026-11-29 13:20 UTC"));
     assert!(!html.contains('\t'));
@@ -2100,7 +2203,9 @@ async fn e2e_regression_streamer_429_nonblocking_and_unchanged_hash() {
         .flush_if_due(
             &api,
             500,
+            None,
             agy_tg::config::Verbosity::Medium,
+            Duration::from_millis(10),
             Duration::from_millis(10),
             1,
         )
@@ -2113,7 +2218,9 @@ async fn e2e_regression_streamer_429_nonblocking_and_unchanged_hash() {
         .flush_if_due(
             &api,
             500,
+            None,
             agy_tg::config::Verbosity::Medium,
+            Duration::from_millis(10),
             Duration::from_millis(10),
             1,
         )
@@ -2131,7 +2238,9 @@ async fn e2e_regression_streamer_429_nonblocking_and_unchanged_hash() {
         .flush_if_due(
             &mock,
             500,
+            None,
             agy_tg::config::Verbosity::Medium,
+            Duration::from_millis(20),
             Duration::from_millis(20),
             1,
         )
@@ -2141,7 +2250,9 @@ async fn e2e_regression_streamer_429_nonblocking_and_unchanged_hash() {
         .flush_if_due(
             &mock,
             500,
+            None,
             agy_tg::config::Verbosity::Medium,
+            Duration::from_millis(20),
             Duration::from_millis(20),
             1,
         )
@@ -2604,5 +2715,872 @@ async fn e2e_ipc_proactive_media_delivery_fallback_security_and_reanchor() {
     )));
 
     ipc_handle.abort();
+    env.acp.shutdown().await;
+}
+
+fn make_priv_msg(id: i64, thread_id: Option<i64>, text: &str) -> Message {
+    Message {
+        message_id: id,
+        message_thread_id: thread_id,
+        from: Some(User {
+            id: 111,
+            first_name: "Tester".to_owned(),
+            ..Default::default()
+        }),
+        chat: Chat {
+            id: 500,
+            kind: "private".to_owned(),
+            ..Default::default()
+        },
+        text: Some(text.to_owned()),
+        ..Default::default()
+    }
+}
+
+async fn send_cb(
+    engine: &Arc<BotEngine<MockTelegramApi>>,
+    upd_id: i64,
+    msg_id: i64,
+    thread_id: Option<i64>,
+    data: &str,
+    markup: Option<InlineKeyboardMarkup>,
+) {
+    engine
+        .handle_update(Update {
+            update_id: upd_id,
+            callback_query: Some(CallbackQuery {
+                id: format!("cb_{upd_id}"),
+                from: User {
+                    id: 111,
+                    first_name: "Tester".to_owned(),
+                    ..Default::default()
+                },
+                message: Some(Box::new(Message {
+                    message_id: msg_id,
+                    message_thread_id: thread_id,
+                    chat: Chat {
+                        id: 500,
+                        kind: "private".to_owned(),
+                        ..Default::default()
+                    },
+                    reply_markup: markup,
+                    ..Default::default()
+                })),
+                data: Some(data.to_owned()),
+            }),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn e2e_effort_footer_status_and_usage_bar() {
+    let mut meta = agy_tg::app::state::SessionMeta {
+        model_label: "Gemini 4 Hydrogen".to_owned(),
+        effort: "xhigh".to_owned(),
+        ..Default::default()
+    };
+    assert_eq!(meta.display_model_with_effort(), "Gemini 4 Hydrogen xhigh");
+    meta.model_label = "Gemini 4 (xhigh)".to_owned();
+    assert_eq!(meta.display_model_with_effort(), "Gemini 4 (xhigh)");
+
+    let usage_html = agy_tg::app::commands::format_usage_html(
+        "Gemini\tGemini 4 Hydrogen\t94%\t2026-11-26T10:00:00Z",
+    );
+    assert!(usage_html.contains("<code>[█████████░]</code> <b>94%</b>"));
+
+    let env = setup_test_env("effort_footer", true, true).await;
+    env.engine
+        .handle_update(Update {
+            update_id: 1,
+            message: Some(make_priv_msg(10, None, "hello effort")),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    sleep(Duration::from_millis(140)).await;
+    env.engine.wait_until_idle(500, 0).await;
+
+    let acts = env.tg.snapshot_actions().await;
+    let has_effort_footer = acts.iter().any(|a| match a {
+        RecordedAction::EditMessage { text, .. } | RecordedAction::SendMessage { text, .. } => {
+            text.contains("Gemini 4 Neon high") && text.contains("auto</footer>")
+        }
+        _ => false,
+    });
+    assert!(has_effort_footer, "footer must contain model effort + mode");
+
+    env.tg.clear_actions().await;
+    env.engine
+        .handle_update(Update {
+            update_id: 2,
+            message: Some(make_priv_msg(11, None, "/status")),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let st_acts = env.tg.snapshot_actions().await;
+    let has_status_effort = st_acts.iter().any(|a| match a {
+        RecordedAction::SendMessage { text, .. } => {
+            text.contains("<b>Effort</b>")
+                && text.contains("<code>high</code>")
+                && text.contains("<b>Cleanup</b>")
+        }
+        _ => false,
+    });
+    assert!(
+        has_status_effort,
+        "/status must display Effort and Cleanup rows"
+    );
+    env.acp.shutdown().await;
+}
+
+#[tokio::test]
+async fn e2e_topic_rename_ui_command_interactive_remote_and_auto_title() {
+    assert_eq!(
+        agy_tg::app::turn_runner::derive_topic_title(
+            "[Replying to #170 (@Fallaida): \"line1\nline2\"]\nhello cek vm mu"
+        ),
+        "hello cek vm mu"
+    );
+    assert_eq!(
+        agy_tg::app::turn_runner::derive_topic_title("[Forwarded from Alice]\nCheck this bug"),
+        "Check this bug"
+    );
+    assert_eq!(
+        agy_tg::app::turn_runner::derive_topic_title("[Forwarded message]"),
+        "Chat"
+    );
+
+    let env = setup_test_env("topic_rename", true, true).await;
+    let tid = 951i64;
+    env.engine
+        .handle_update(Update {
+            update_id: 1,
+            message: Some(Message {
+                message_id: tid,
+                message_thread_id: Some(tid),
+                from: Some(User {
+                    id: 111,
+                    first_name: "Tester".to_owned(),
+                    ..Default::default()
+                }),
+                chat: Chat {
+                    id: 500,
+                    kind: "private".to_owned(),
+                    ..Default::default()
+                },
+                forum_topic_created: Some(ForumTopicCreated {
+                    name: "New Chat".to_owned(),
+                    icon_color: None,
+                    icon_custom_emoji_id: None,
+                    is_name_implicit: Some(true),
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    env.engine
+        .handle_update(Update {
+            update_id: 2,
+            message: Some(make_priv_msg(1001, Some(tid), "please emit_title now")),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    sleep(Duration::from_millis(140)).await;
+    env.engine.wait_until_idle(500, tid).await;
+
+    let acts = env.tg.snapshot_actions().await;
+    assert!(acts.iter().any(|a| matches!(
+        a,
+        RecordedAction::EditTopic {
+            chat_id: 500,
+            thread_id: 951,
+            name: Some(n)
+        } if n == "Auth Redirect Fix"
+    )));
+
+    env.tg.clear_actions().await;
+    env.engine
+        .handle_update(Update {
+            update_id: 3,
+            message: Some(make_priv_msg(1002, Some(tid), "/rename Custom Workspace")),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let acts = env.tg.snapshot_actions().await;
+    assert!(acts.iter().any(|a| matches!(
+        a,
+        RecordedAction::EditTopic {
+            thread_id: 951,
+            name: Some(n),
+            ..
+        } if n == "Custom Workspace"
+    )));
+
+    env.tg.clear_actions().await;
+    env.engine
+        .handle_update(Update {
+            update_id: 4,
+            message: Some(make_priv_msg(1003, Some(tid), "emit_title again")),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    sleep(Duration::from_millis(140)).await;
+    env.engine.wait_until_idle(500, tid).await;
+    let acts = env.tg.snapshot_actions().await;
+    assert!(
+        !acts
+            .iter()
+            .any(|a| matches!(a, RecordedAction::EditTopic { .. })),
+        "explicit rename must not be overwritten by SessionInfoUpdate"
+    );
+
+    env.tg.clear_actions().await;
+    env.engine
+        .handle_update(Update {
+            update_id: 5,
+            message: Some(make_priv_msg(1004, Some(tid), "/rename")),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    env.engine
+        .handle_update(Update {
+            update_id: 6,
+            message: Some(make_priv_msg(1005, Some(tid), "Interactive Title")),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let acts = env.tg.snapshot_actions().await;
+    assert!(acts.iter().any(|a| matches!(
+        a,
+        RecordedAction::EditTopic {
+            thread_id: 951,
+            name: Some(n),
+            ..
+        } if n == "Interactive Title"
+    )));
+
+    env.tg.clear_actions().await;
+    env.engine
+        .handle_update(Update {
+            update_id: 7,
+            message: Some(make_priv_msg(1006, None, "/rename 951 Remote Title")),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let acts = env.tg.snapshot_actions().await;
+    assert!(acts.iter().any(|a| matches!(
+        a,
+        RecordedAction::EditTopic {
+            thread_id: 951,
+            name: Some(n),
+            ..
+        } if n == "Remote Title"
+    )));
+
+    env.engine
+        .handle_update(Update {
+            update_id: 8,
+            message: Some(Message {
+                message_id: 1007,
+                message_thread_id: Some(tid),
+                from: Some(User {
+                    id: 111,
+                    first_name: "Tester".to_owned(),
+                    ..Default::default()
+                }),
+                chat: Chat {
+                    id: 500,
+                    kind: "private".to_owned(),
+                    ..Default::default()
+                },
+                forum_topic_edited: Some(ForumTopicEdited {
+                    name: Some("UI Renamed Topic".to_owned()),
+                    icon_custom_emoji_id: None,
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let binding = env
+        .engine
+        .state
+        .storage
+        .get_or_init_binding(
+            500,
+            tid,
+            "/tmp",
+            &[],
+            agy_tg::config::Verbosity::Medium,
+            agy_tg::config::TableMode::Auto,
+            PermissionPolicy::Auto,
+        )
+        .unwrap();
+    assert_eq!(binding.topic_name.as_deref(), Some("UI Renamed Topic"));
+    assert!(!binding.topic_name_implicit);
+    env.acp.shutdown().await;
+}
+
+#[tokio::test]
+async fn e2e_ephemeral_autodelete_keep_close_and_safety() {
+    let env = setup_test_env_with("ephemeral_del", true, true, |cfg| {
+        cfg.telegram.use_rich_drafts = false;
+        cfg.telegram.auto_delete_secs = 1;
+        cfg.telegram.auto_delete_user_commands = true;
+        cfg.telegram.max_messages_per_topic = 100;
+    })
+    .await;
+
+    env.engine
+        .handle_update(Update {
+            update_id: 1,
+            message: Some(make_priv_msg(501, None, "/usage")),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let acts_before = env.tg.snapshot_actions().await;
+    let usage_msg = acts_before.iter().find_map(|a| match a {
+        RecordedAction::SendMessage {
+            message_id, markup, ..
+        } => Some((*message_id, markup.clone())),
+        _ => None,
+    });
+    let (usage_bot_id, usage_markup) = usage_msg.expect("/usage message");
+    let flat_cb: Vec<&str> = usage_markup
+        .as_ref()
+        .map(|m| {
+            m.inline_keyboard
+                .iter()
+                .flatten()
+                .filter_map(|b| b.callback_data.as_deref())
+                .collect()
+        })
+        .unwrap_or_default();
+    assert!(flat_cb.contains(&"cb:keep"));
+    assert!(flat_cb.contains(&"cb:close"));
+
+    sleep(Duration::from_millis(1250)).await;
+    let acts_after = env.tg.snapshot_actions().await;
+    assert!(acts_after.iter().any(|a| matches!(
+        a,
+        RecordedAction::DeleteMessages { message_ids, .. }
+            if message_ids.contains(&usage_bot_id) && message_ids.contains(&501)
+    )));
+
+    env.tg.clear_actions().await;
+    env.engine
+        .handle_update(Update {
+            update_id: 2,
+            message: Some(make_priv_msg(502, None, "/status")),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let st_send = env
+        .tg
+        .snapshot_actions()
+        .await
+        .into_iter()
+        .find_map(|a| match a {
+            RecordedAction::SendMessage {
+                message_id, markup, ..
+            } => Some((message_id, markup)),
+            _ => None,
+        });
+    let (status_bot_id, status_markup) = st_send.expect("/status card");
+    send_cb(
+        &env.engine,
+        3,
+        status_bot_id,
+        None,
+        "cb:keep",
+        status_markup,
+    )
+    .await;
+    sleep(Duration::from_millis(1250)).await;
+    let acts_keep = env.tg.snapshot_actions().await;
+    assert!(acts_keep.iter().any(|a| matches!(
+        a,
+        RecordedAction::EditReplyMarkup { message_id, .. } if *message_id == status_bot_id
+    )));
+    assert!(!acts_keep.iter().any(|a| match a {
+        RecordedAction::DeleteMessages { message_ids, .. } => message_ids.contains(&status_bot_id),
+        RecordedAction::DeleteMessage { message_id, .. } => *message_id == status_bot_id,
+        _ => false,
+    }));
+
+    env.tg.clear_actions().await;
+    env.engine
+        .handle_update(Update {
+            update_id: 4,
+            message: Some(make_priv_msg(503, None, "/context")),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let ctx_bot_id = env
+        .tg
+        .snapshot_actions()
+        .await
+        .iter()
+        .find_map(|a| match a {
+            RecordedAction::SendMessage { message_id, .. } => Some(*message_id),
+            _ => None,
+        })
+        .unwrap();
+    send_cb(&env.engine, 5, ctx_bot_id, None, "cb:close", None).await;
+    let acts_close = env.tg.snapshot_actions().await;
+    assert!(acts_close.iter().any(|a| matches!(
+        a,
+        RecordedAction::DeleteMessages { message_ids, .. }
+            if message_ids.contains(&ctx_bot_id) && message_ids.contains(&503)
+    )));
+
+    env.tg.clear_actions().await;
+    env.engine
+        .handle_update(Update {
+            update_id: 6,
+            message: Some(make_priv_msg(504, None, "/effort")),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let eff_bot_id = env
+        .tg
+        .snapshot_actions()
+        .await
+        .iter()
+        .find_map(|a| match a {
+            RecordedAction::SendMessage { message_id, .. } => Some(*message_id),
+            _ => None,
+        })
+        .unwrap();
+    send_cb(&env.engine, 7, eff_bot_id, None, "cb:effort:low", None).await;
+    sleep(Duration::from_millis(1250)).await;
+    let acts_eff = env.tg.snapshot_actions().await;
+    assert!(acts_eff.iter().any(|a| matches!(
+        a,
+        RecordedAction::DeleteMessages { message_ids, .. }
+            if message_ids.contains(&eff_bot_id) && message_ids.contains(&504)
+    )));
+
+    env.tg.clear_actions().await;
+    env.engine
+        .handle_update(Update {
+            update_id: 8,
+            message: Some(make_priv_msg(505, None, "keep my AI answer forever")),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    sleep(Duration::from_millis(140)).await;
+    env.engine.wait_until_idle(500, 0).await;
+    sleep(Duration::from_millis(1200)).await;
+    let acts_ai = env.tg.snapshot_actions().await;
+    assert!(
+        !acts_ai.iter().any(|a| matches!(
+            a,
+            RecordedAction::DeleteMessages { .. } | RecordedAction::DeleteMessage { .. }
+        )),
+        "AI answers must never be auto-deleted"
+    );
+    env.acp.shutdown().await;
+}
+
+#[tokio::test]
+async fn e2e_per_topic_max_messages_isolation_and_resilience() {
+    let env = setup_test_env_with("topic_limit", true, true, |cfg| {
+        cfg.telegram.use_rich_drafts = false;
+        cfg.telegram.auto_delete_secs = 0;
+        cfg.telegram.max_messages_per_topic = 3;
+    })
+    .await;
+
+    let topic_a = 910i64;
+    let topic_b = 920i64;
+
+    let gen_uid = env.tg.next_id.fetch_add(1, Ordering::SeqCst);
+    env.engine
+        .handle_update(Update {
+            update_id: 1,
+            message: Some(make_priv_msg(gen_uid, None, "general msg 1")),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    sleep(Duration::from_millis(120)).await;
+    env.engine.wait_until_idle(500, 0).await;
+
+    let topic_b_uid = env.tg.next_id.fetch_add(1, Ordering::SeqCst);
+    env.engine
+        .handle_update(Update {
+            update_id: 2,
+            message: Some(make_priv_msg(topic_b_uid, Some(topic_b), "topic b msg 1")),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    sleep(Duration::from_millis(120)).await;
+    env.engine.wait_until_idle(500, topic_b).await;
+
+    env.tg.clear_actions().await;
+    let mut first_a_uid = 0i64;
+    for idx in 0..3i64 {
+        let uid = env.tg.next_id.fetch_add(1, Ordering::SeqCst);
+        if idx == 0 {
+            first_a_uid = uid;
+        }
+        env.engine
+            .handle_update(Update {
+                update_id: 10 + idx,
+                message: Some(make_priv_msg(
+                    uid,
+                    Some(topic_a),
+                    &format!("topic a turn {idx}"),
+                )),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        sleep(Duration::from_millis(120)).await;
+        env.engine.wait_until_idle(500, topic_a).await;
+    }
+
+    let acts = env.tg.snapshot_actions().await;
+    let mut deleted_ids = Vec::new();
+    for a in &acts {
+        match a {
+            RecordedAction::DeleteMessages { message_ids, .. } => {
+                deleted_ids.extend(message_ids);
+            }
+            RecordedAction::DeleteMessage { message_id, .. } => {
+                deleted_ids.push(*message_id);
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        deleted_ids.contains(&first_a_uid),
+        "oldest topic A message must be pruned"
+    );
+    assert!(
+        !deleted_ids.contains(&gen_uid),
+        "General messages must stay untouched"
+    );
+    assert!(
+        !deleted_ids.contains(&topic_b_uid),
+        "Topic B messages must stay untouched"
+    );
+    assert!(
+        !deleted_ids.contains(&topic_a),
+        "topic root thread_id must never be deleted"
+    );
+    assert!(
+        env.engine
+            .state
+            .storage
+            .count_topic_messages(500, topic_a)
+            .unwrap()
+            <= 3
+    );
+
+    env.tg.fail_delete_messages.store(true, Ordering::SeqCst);
+    env.tg.clear_actions().await;
+    env.engine
+        .handle_update(Update {
+            update_id: 20,
+            message: Some(make_priv_msg(
+                env.tg.next_id.fetch_add(1, Ordering::SeqCst),
+                Some(topic_a),
+                "topic a fallback prune",
+            )),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    sleep(Duration::from_millis(120)).await;
+    env.engine.wait_until_idle(500, topic_a).await;
+    let acts_fb = env.tg.snapshot_actions().await;
+    assert!(
+        acts_fb
+            .iter()
+            .any(|a| matches!(a, RecordedAction::DeleteMessage { .. })),
+        "failed batch deleteMessages must fall back to individual deleteMessage"
+    );
+    assert!(
+        env.engine
+            .state
+            .storage
+            .count_topic_messages(500, topic_a)
+            .unwrap()
+            <= 3
+    );
+    env.acp.shutdown().await;
+}
+
+#[tokio::test]
+async fn e2e_native_draft_streaming_stop_and_fallback() {
+    let env = setup_test_env_with("draft_streaming", true, true, |cfg| {
+        cfg.telegram.use_rich_drafts = true;
+        cfg.telegram.draft_edit_interval_ms = 50;
+        cfg.telegram.auto_delete_secs = 0;
+        cfg.telegram.max_messages_per_topic = 0;
+    })
+    .await;
+
+    env.engine
+        .handle_update(Update {
+            update_id: 1,
+            message: Some(make_priv_msg(601, None, "hello draft")),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    sleep(Duration::from_millis(140)).await;
+    env.engine.wait_until_idle(500, 0).await;
+
+    let acts = env.tg.snapshot_actions().await;
+    assert!(acts.iter().any(|a| matches!(
+        a,
+        RecordedAction::SendDraft {
+            chat_id: 500,
+            text,
+            can_stop: true,
+            ..
+        } if text.contains("<tg-thinking>")
+    )));
+    assert!(acts.iter().any(|a| matches!(
+        a,
+        RecordedAction::SendMessage { chat_id: 500, text, .. } if text.contains("OK | text=hello draft")
+    )));
+
+    env.tg.clear_actions().await;
+    env.engine
+        .handle_update(Update {
+            update_id: 2,
+            message: Some(make_priv_msg(602, None, "slow_turn draft")),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let mut active_draft_id = None;
+    for _ in 0..30 {
+        sleep(Duration::from_millis(40)).await;
+        if let Some(did) = env
+            .tg
+            .snapshot_actions()
+            .await
+            .iter()
+            .find_map(|a| match a {
+                RecordedAction::SendDraft { draft_id, .. } => Some(*draft_id),
+                _ => None,
+            })
+        {
+            active_draft_id = Some(did);
+            break;
+        }
+    }
+    let did = active_draft_id.expect("active draft_id during slow_turn");
+    env.engine
+        .handle_update(Update {
+            update_id: 3,
+            stopped_message_generation: Some(MessageGenerationStopped {
+                chat: Chat {
+                    id: 500,
+                    kind: "private".to_owned(),
+                    ..Default::default()
+                },
+                message_thread_id: None,
+                draft_id: did,
+            }),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    env.engine.wait_until_idle(500, 0).await;
+    let acts_stop = env.tg.snapshot_actions().await;
+    assert!(acts_stop.iter().any(|a| matches!(
+        a,
+        RecordedAction::SendMessage { text, .. } if text.contains("Stopped mid-turn.")
+    )));
+
+    env.tg.clear_actions().await;
+    env.tg.fail_drafts.store(true, Ordering::SeqCst);
+    env.engine
+        .handle_update(Update {
+            update_id: 4,
+            message: Some(make_priv_msg(603, None, "hello fallback")),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    sleep(Duration::from_millis(140)).await;
+    env.engine.wait_until_idle(500, 0).await;
+    let acts_fb = env.tg.snapshot_actions().await;
+    assert!(acts_fb.iter().any(|a| matches!(
+        a,
+        RecordedAction::SendMessage { text, .. } if text.contains("Thinking")
+    )));
+    env.acp.shutdown().await;
+}
+
+#[tokio::test]
+async fn e2e_settings_topics_and_compact() {
+    let env = setup_test_env("settings_compact", true, true).await;
+    env.engine
+        .handle_update(Update {
+            update_id: 1,
+            message: Some(make_priv_msg(701, None, "/settings")),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let settings_msg_id = env
+        .tg
+        .snapshot_actions()
+        .await
+        .iter()
+        .find_map(|a| match a {
+            RecordedAction::SendMessage {
+                message_id, text, ..
+            } if text.contains("<h3>⚙️ Settings</h3>") => Some(*message_id),
+            _ => None,
+        })
+        .expect("/settings card");
+
+    send_cb(
+        &env.engine,
+        2,
+        settings_msg_id,
+        None,
+        "cb:set:menu:effort",
+        None,
+    )
+    .await;
+    send_cb(&env.engine, 3, settings_msg_id, None, "cb:sa:e:low", None).await;
+    let acts = env.tg.snapshot_actions().await;
+    assert!(acts.iter().any(|a| matches!(
+        a,
+        RecordedAction::EditMessage { message_id, text, .. }
+            if *message_id == settings_msg_id && text.contains("<code>low</code>")
+    )));
+    send_cb(&env.engine, 4, settings_msg_id, None, "cb:close", None).await;
+
+    env.tg.clear_actions().await;
+    env.engine
+        .handle_update(Update {
+            update_id: 5,
+            message: Some(make_priv_msg(702, None, "check high_ctx warning")),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    sleep(Duration::from_millis(140)).await;
+    env.engine.wait_until_idle(500, 0).await;
+    let acts_high = env.tg.snapshot_actions().await;
+    assert!(acts_high.iter().any(|a| match a {
+        RecordedAction::SendMessage { text, markup, .. }
+        | RecordedAction::EditMessage { text, markup, .. } => {
+            text.contains("⚠️ high ctx (/compact)")
+                && markup
+                    .as_ref()
+                    .map(|m| {
+                        m.inline_keyboard
+                            .iter()
+                            .flatten()
+                            .any(|b| b.callback_data.as_deref() == Some("cb:compact"))
+                    })
+                    .unwrap_or(false)
+        }
+        _ => false,
+    }));
+
+    env.tg.clear_actions().await;
+    send_cb(&env.engine, 6, 799, None, "cb:compact", None).await;
+    let acts_cmp = env.tg.snapshot_actions().await;
+    assert!(acts_cmp.iter().any(|a| matches!(
+        a,
+        RecordedAction::EditMessage { text, .. } if text.contains("Context compacted") && text.contains("e2e-sess-2")
+    )));
+
+    env.engine
+        .handle_update(Update {
+            update_id: 7,
+            message: Some(make_priv_msg(703, None, "/project demo_proj")),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let new_tid = env
+        .tg
+        .snapshot_actions()
+        .await
+        .iter()
+        .find_map(|a| match a {
+            RecordedAction::CreateTopic { thread_id, .. } => Some(*thread_id),
+            _ => None,
+        })
+        .expect("created topic id");
+
+    env.tg.clear_actions().await;
+    env.engine
+        .handle_update(Update {
+            update_id: 8,
+            message: Some(make_priv_msg(704, None, "/topics")),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let topics_msg_id = env
+        .tg
+        .snapshot_actions()
+        .await
+        .iter()
+        .find_map(|a| match a {
+            RecordedAction::SendMessage {
+                message_id, text, ..
+            } if text.contains("Topics &amp; Workspaces") => Some(*message_id),
+            _ => None,
+        })
+        .expect("/topics card");
+    send_cb(
+        &env.engine,
+        9,
+        topics_msg_id,
+        None,
+        &format!("cb:topic_del_ask:{new_tid}"),
+        None,
+    )
+    .await;
+    send_cb(
+        &env.engine,
+        10,
+        topics_msg_id,
+        None,
+        &format!("cb:topic_del_confirm:{new_tid}"),
+        None,
+    )
+    .await;
+    let acts_top = env.tg.snapshot_actions().await;
+    assert!(acts_top.iter().any(|a| matches!(
+        a,
+        RecordedAction::DeleteTopic { thread_id, .. } if *thread_id == new_tid
+    )));
+
     env.acp.shutdown().await;
 }

@@ -101,4 +101,15 @@ cargo clippy --all-targets --all-features -- -D warnings
 echo "== 4. test =="
 cargo test --all-features
 
+echo "== 5. mcp-bridge stdio JSON-RPC smoke check =="
+SMOKE_OUT=$(printf '%s\n%s\n' \
+  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' \
+  '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}' \
+  | AGY_TG_IPC_SOCKET=/tmp/nonexistent.sock AGY_TG_IPC_TOKEN=smoke AGY_TG_CHAT_ID=12345 \
+    cargo run --quiet -- mcp-bridge)
+echo "$SMOKE_OUT" | grep -q '"telegram_bridge"'
+echo "$SMOKE_OUT" | grep -q '"telegram_send_file"'
+echo "$SMOKE_OUT" | grep -q '"telegram_send_media_group"'
+
 echo "OK — check green."
+

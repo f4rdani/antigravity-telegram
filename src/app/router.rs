@@ -4,6 +4,8 @@ use crate::app::auth_flow::{handle_auth_code_input, load_binding, send_html};
 use crate::app::callbacks::{CallbackOutcome, handle_callback_query, make_queued_item};
 use crate::app::cmd_exec::{CommandDispatch, handle_bridge_command};
 use crate::app::commands::{build_bot_commands, parse_slash_command};
+use crate::app::ephemeral::{EphemeralKind, send_ephemeral_html, track_and_prune_message};
+use crate::app::settings::apply_topic_rename;
 use crate::app::state::{EngineState, PendingIngressBatch};
 use crate::app::turn_runner::{apply_meta_update, run_turn_worker};
 use crate::config::AppConfig;
@@ -13,8 +15,8 @@ use crate::storage::Storage;
 use crate::telegram::api::TelegramApi;
 use crate::telegram::media::extract_batch_context;
 use crate::telegram::types::{
-    CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message, MessageReactionUpdated,
-    Update,
+    CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message, MessageGenerationStopped,
+    MessageReactionUpdated, Update,
 };
 use std::path::Path;
 use std::sync::Arc;
@@ -225,6 +227,9 @@ impl<T: TelegramApi + 'static> BotEngine<T> {
         if let Some(reaction) = update.message_reaction {
             return self.on_reaction(reaction).await;
         }
+        if let Some(stopped) = update.stopped_message_generation {
+            return self.on_stopped_generation(stopped).await;
+        }
         Ok(())
     }
 
@@ -288,10 +293,22 @@ impl<T: TelegramApi + 'static> BotEngine<T> {
 
         if let Some(edited) = &msg.forum_topic_edited {
             if let Some(name) = &edited.name {
+                let clean: String = name.trim().chars().take(128).collect();
                 let mut binding = load_binding(&self.state, chat_id, thread_key).await?;
-                binding.topic_name = Some(name.trim().to_owned());
+                binding.topic_name = Some(clean.clone());
                 binding.topic_name_implicit = false;
                 self.state.storage.save_binding(&binding)?;
+                if let Some(sid) = &binding.session_id
+                    && let Some(meta) = self.state.sessions.lock().await.get_mut(sid)
+                {
+                    meta.title = clean.clone();
+                }
+                let _ = self.state.storage.record_audit(
+                    user_id,
+                    chat_id,
+                    "topic_renamed_ui",
+                    &format!("thread={thread_key} name={clean}"),
+                );
             }
             return Ok(());
         }
@@ -310,6 +327,58 @@ impl<T: TelegramApi + 'static> BotEngine<T> {
             return handle_auth_code_input(&self.state, &msg, &text_trim).await;
         }
 
+        let rename_pending = {
+            let mut guard = self.state.awaiting_rename.lock().await;
+            if let Some(entry) = guard.get(&(chat_id, thread_key))
+                && entry.started_at.elapsed().as_secs() > 120
+            {
+                guard.remove(&(chat_id, thread_key));
+                None
+            } else if !text_trim.is_empty() && !text_trim.starts_with('/') {
+                guard.remove(&(chat_id, thread_key))
+            } else {
+                None
+            }
+        };
+        if let Some(pending) = rename_pending {
+            let new_name = apply_topic_rename(
+                &self.state,
+                chat_id,
+                pending.target_thread_id,
+                &text_trim,
+                user_id,
+            )
+            .await?;
+            self.state
+                .ephemeral
+                .dismiss_now(
+                    self.state.tg.as_ref(),
+                    &self.state.storage,
+                    chat_id,
+                    thread_key,
+                    pending.prompt_msg_id,
+                    pending.trigger_msg_id,
+                )
+                .await;
+            let _ = self.state.tg.delete_message(chat_id, msg.message_id).await;
+            let binding = load_binding(&self.state, chat_id, thread_key).await?;
+            send_ephemeral_html(
+                &self.state,
+                &binding,
+                chat_id,
+                thread_id,
+                None,
+                &format!(
+                    "✅ Topic renamed to <b>{}</b>",
+                    crate::markdown::escape_html(&new_name)
+                ),
+                None,
+                EphemeralKind::Confirmation,
+            )
+            .await?;
+            return Ok(());
+        }
+
         if !msg.has_media() && !msg.is_forwarded() {
             if let Some(shell_cmd) = text_trim.strip_prefix('!')
                 && !shell_cmd.trim().is_empty()
@@ -325,6 +394,15 @@ impl<T: TelegramApi + 'static> BotEngine<T> {
                 match handle_bridge_command(&self.state, &msg, &cmd, &args).await {
                     Ok(CommandDispatch::Handled) => return Ok(()),
                     Ok(CommandDispatch::ForwardToAgy(normalized)) => {
+                        track_and_prune_message(
+                            &self.state,
+                            chat_id,
+                            thread_key,
+                            msg.message_id,
+                            "user",
+                            false,
+                        )
+                        .await;
                         let blocks = vec![ContentBlock::Text {
                             text: normalized.clone(),
                         }];
@@ -433,6 +511,17 @@ impl<T: TelegramApi + 'static> BotEngine<T> {
             &prepared.media_summary,
             &prepared.saved_files,
         );
+        for m in &messages {
+            track_and_prune_message(
+                &self.state,
+                chat_id,
+                thread_key,
+                m.message_id,
+                "user",
+                false,
+            )
+            .await;
+        }
 
         self.enqueue_or_start_turn(
             chat_id,
@@ -659,6 +748,35 @@ impl<T: TelegramApi + 'static> BotEngine<T> {
         Ok(())
     }
 
+    async fn on_stopped_generation(
+        self: &Arc<Self>,
+        stopped: MessageGenerationStopped,
+    ) -> Result<(), AppError> {
+        let chat_id = stopped.chat.id;
+        if !self.state.guard.is_chat_allowed(chat_id) {
+            return Ok(());
+        }
+        let thread_key = stopped.message_thread_id.unwrap_or(0);
+        let active = self
+            .state
+            .active_turns
+            .lock()
+            .await
+            .get(&(chat_id, thread_key))
+            .cloned();
+        if let Some(turn) = active
+            && turn.draft_id == Some(stopped.draft_id)
+        {
+            turn.cancel_requested.store(true, Ordering::SeqCst);
+            let _ = self.state.acp.cancel(&turn.session_id).await;
+            self.state
+                .permissions
+                .cancel_for_session(self.state.tg.as_ref(), &self.state.acp, &turn.session_id)
+                .await;
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn enqueue_or_start_turn(
         self: &Arc<Self>,
@@ -754,6 +872,15 @@ impl<T: TelegramApi + 'static> BotEngine<T> {
     }
 
     async fn report_command_error(&self, msg: &Message, err: &AppError) {
+        track_and_prune_message(
+            &self.state,
+            msg.chat.id,
+            msg.thread_key(),
+            msg.message_id,
+            "user",
+            false,
+        )
+        .await;
         let safe = self.state.redactor.redact(&err.to_string());
         warn!(error = %safe, "bridge command failed");
         let body = format!(

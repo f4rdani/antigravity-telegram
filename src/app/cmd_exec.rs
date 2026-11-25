@@ -7,7 +7,15 @@ use crate::app::commands::{
     collect_host_status, normalize_tg_command_name, render_config_keyboard, render_help_html,
     render_resume_keyboard, run_host_command,
 };
-use crate::app::state::EngineState;
+use crate::app::ephemeral::{
+    EphemeralKind, effective_auto_delete_secs, effective_max_messages, prune_topic_if_needed,
+    send_ephemeral_html, track_and_prune_message,
+};
+use crate::app::settings::{
+    apply_topic_delete, apply_topic_rename, build_settings_home, build_topics_dashboard,
+    execute_smart_compact, render_autodel_rows, render_msglimit_rows,
+};
+use crate::app::state::{AwaitingRename, EngineState};
 use crate::config::{PermissionPolicy, TableMode, Verbosity};
 use crate::error::AppError;
 use crate::markdown::{escape_html, format_context_bar};
@@ -18,13 +26,14 @@ use std::path::Path;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use tokio::time::Instant;
 
 pub enum CommandDispatch {
     Handled,
     ForwardToAgy(String),
 }
 
-pub async fn handle_bridge_command<T: TelegramApi>(
+pub async fn handle_bridge_command<T: TelegramApi + 'static>(
     state: &Arc<EngineState<T>>,
     msg: &Message,
     cmd: &str,
@@ -50,10 +59,165 @@ pub async fn handle_bridge_command<T: TelegramApi>(
                 Vec::new()
             };
             let help = render_help_html(&dynamic);
-            send_html(state, chat_id, thread_id, Some(msg.message_id), &help, None).await?;
+            send_ephemeral_html(
+                state,
+                &binding,
+                chat_id,
+                thread_id,
+                Some(msg.message_id),
+                &help,
+                None,
+                EphemeralKind::ReadOnlyCard,
+            )
+            .await?;
+            Ok(CommandDispatch::Handled)
+        }
+        "settings" => {
+            let (html, markup) = build_settings_home(state, &binding).await;
+            send_ephemeral_html(
+                state,
+                &binding,
+                chat_id,
+                thread_id,
+                Some(msg.message_id),
+                &html,
+                Some(markup),
+                EphemeralKind::Picker,
+            )
+            .await?;
+            Ok(CommandDispatch::Handled)
+        }
+        "topics" => {
+            let (html, markup) = build_topics_dashboard(state, chat_id).await?;
+            send_ephemeral_html(
+                state,
+                &binding,
+                chat_id,
+                thread_id,
+                Some(msg.message_id),
+                &html,
+                Some(markup),
+                EphemeralKind::ReadOnlyCard,
+            )
+            .await?;
+            Ok(CommandDispatch::Handled)
+        }
+        "autodelete" => {
+            if args.is_empty() {
+                let cur = effective_auto_delete_secs(state, &binding);
+                let label = if cur == 0 {
+                    "off".to_owned()
+                } else {
+                    format!("{cur}s")
+                };
+                let markup = InlineKeyboardMarkup {
+                    inline_keyboard: render_autodel_rows(cur, "cb:autodel"),
+                };
+                send_ephemeral_html(
+                    state,
+                    &binding,
+                    chat_id,
+                    thread_id,
+                    Some(msg.message_id),
+                    &format!("🧹 <b>Auto-Delete Settings/Info</b>\nCurrent: <code>{label}</code>"),
+                    Some(markup),
+                    EphemeralKind::Picker,
+                )
+                .await?;
+            } else {
+                let secs = parse_autodelete_arg(args)?;
+                binding.auto_delete_secs = Some(secs);
+                state.storage.save_binding(&binding)?;
+                let label = if secs == 0 {
+                    "off".to_owned()
+                } else {
+                    format!("{secs}s")
+                };
+                send_ephemeral_html(
+                    state,
+                    &binding,
+                    chat_id,
+                    thread_id,
+                    Some(msg.message_id),
+                    &format!("✅ Auto-delete set to <code>{label}</code>"),
+                    None,
+                    EphemeralKind::Confirmation,
+                )
+                .await?;
+            }
+            Ok(CommandDispatch::Handled)
+        }
+        "msglimit" => {
+            if args.is_empty() {
+                let cur = effective_max_messages(state, &binding);
+                let label = if cur == 0 {
+                    "unlimited".to_owned()
+                } else {
+                    cur.to_string()
+                };
+                let markup = InlineKeyboardMarkup {
+                    inline_keyboard: render_msglimit_rows(cur, "cb:msglimit"),
+                };
+                send_ephemeral_html(
+                    state,
+                    &binding,
+                    chat_id,
+                    thread_id,
+                    Some(msg.message_id),
+                    &format!("📦 <b>Max Messages Per Topic</b>\nCurrent: <code>{label}</code>"),
+                    Some(markup),
+                    EphemeralKind::Picker,
+                )
+                .await?;
+            } else {
+                let cap = parse_msglimit_arg(args)?;
+                binding.max_messages_per_topic = Some(cap);
+                state.storage.save_binding(&binding)?;
+                prune_topic_if_needed(state, chat_id, thread_key).await;
+                let label = if cap == 0 {
+                    "unlimited".to_owned()
+                } else {
+                    cap.to_string()
+                };
+                send_ephemeral_html(
+                    state,
+                    &binding,
+                    chat_id,
+                    thread_id,
+                    Some(msg.message_id),
+                    &format!("✅ Max messages per topic set to <code>{label}</code>"),
+                    None,
+                    EphemeralKind::Confirmation,
+                )
+                .await?;
+            }
+            Ok(CommandDispatch::Handled)
+        }
+        "compact" => {
+            let has_native =
+                has_native_command(state, binding.session_id.as_deref(), "compact").await;
+            if has_native {
+                let line = if args.is_empty() {
+                    "/compact".to_owned()
+                } else {
+                    format!("/compact {args}")
+                };
+                return Ok(CommandDispatch::ForwardToAgy(line));
+            }
+            execute_smart_compact(
+                state,
+                &mut binding,
+                chat_id,
+                thread_id,
+                thread_key,
+                Some(msg.message_id),
+            )
+            .await?;
             Ok(CommandDispatch::Handled)
         }
         "login" | "auth" => {
+            track_and_prune_message(state, chat_id, thread_key, msg.message_id, "user", false)
+                .await;
             if args.eq_ignore_ascii_case("status") {
                 let alive = state.acp.is_alive().await;
                 let info = state.acp.agent_info().await;
@@ -80,6 +244,8 @@ pub async fn handle_bridge_command<T: TelegramApi>(
             Ok(CommandDispatch::Handled)
         }
         "logout" => {
+            track_and_prune_message(state, chat_id, thread_key, msg.message_id, "user", false)
+                .await;
             let _ = state.acp.logout().await;
             state.storage.clear_all_session_ids()?;
             state.sessions.lock().await.clear();
@@ -100,19 +266,51 @@ pub async fn handle_bridge_command<T: TelegramApi>(
         }
         "stop" | "cancel" => {
             if let Some(pending) = state
+                .awaiting_rename
+                .lock()
+                .await
+                .remove(&(chat_id, thread_key))
+            {
+                state
+                    .ephemeral
+                    .dismiss_now(
+                        state.tg.as_ref(),
+                        &state.storage,
+                        chat_id,
+                        thread_key,
+                        pending.prompt_msg_id,
+                        pending.trigger_msg_id,
+                    )
+                    .await;
+                send_ephemeral_html(
+                    state,
+                    &binding,
+                    chat_id,
+                    thread_id,
+                    Some(msg.message_id),
+                    "⏹ Rename cancelled.",
+                    None,
+                    EphemeralKind::Confirmation,
+                )
+                .await?;
+                return Ok(CommandDispatch::Handled);
+            }
+            if let Some(pending) = state
                 .awaiting_auth
                 .lock()
                 .await
                 .remove(&(chat_id, thread_key))
             {
                 pending.login_session.cancel().await;
-                send_html(
+                send_ephemeral_html(
                     state,
+                    &binding,
                     chat_id,
                     thread_id,
                     Some(msg.message_id),
                     "⏹ Login cancelled.",
                     None,
+                    EphemeralKind::Confirmation,
                 )
                 .await?;
                 return Ok(CommandDispatch::Handled);
@@ -130,23 +328,27 @@ pub async fn handle_bridge_command<T: TelegramApi>(
                     .permissions
                     .cancel_for_session(state.tg.as_ref(), &state.acp, &turn.session_id)
                     .await;
-                send_html(
+                send_ephemeral_html(
                     state,
+                    &binding,
                     chat_id,
                     thread_id,
                     Some(msg.message_id),
                     "⏹ Interrupt signal sent to active turn.",
                     None,
+                    EphemeralKind::Confirmation,
                 )
                 .await?;
             } else {
-                send_html(
+                send_ephemeral_html(
                     state,
+                    &binding,
                     chat_id,
                     thread_id,
                     Some(msg.message_id),
                     "ℹ️ No active turn is currently running.",
                     None,
+                    EphemeralKind::Confirmation,
                 )
                 .await?;
             }
@@ -164,8 +366,9 @@ pub async fn handle_bridge_command<T: TelegramApi>(
             state.storage.save_binding(&binding)?;
             match ensure_session_for_binding(state, &mut binding).await {
                 Ok(new_sid) => {
-                    send_html(
+                    send_ephemeral_html(
                         state,
+                        &binding,
                         chat_id,
                         thread_id,
                         Some(msg.message_id),
@@ -175,6 +378,7 @@ pub async fn handle_bridge_command<T: TelegramApi>(
                             escape_html(&binding.cwd)
                         ),
                         None,
+                        EphemeralKind::Confirmation,
                     )
                     .await?;
                 }
@@ -197,25 +401,29 @@ pub async fn handle_bridge_command<T: TelegramApi>(
                 Err(e) => return Err(e),
             };
             if list.sessions.is_empty() {
-                send_html(
+                send_ephemeral_html(
                     state,
+                    &binding,
                     chat_id,
                     thread_id,
                     Some(msg.message_id),
                     "ℹ️ No saved sessions found.",
                     None,
+                    EphemeralKind::Confirmation,
                 )
                 .await?;
                 return Ok(CommandDispatch::Handled);
             }
             let (text, markup) = render_resume_keyboard(&list.sessions, 0);
-            send_html(
+            send_ephemeral_html(
                 state,
+                &binding,
                 chat_id,
                 thread_id,
                 Some(msg.message_id),
                 &text,
                 Some(markup),
+                EphemeralKind::Picker,
             )
             .await?;
             Ok(CommandDispatch::Handled)
@@ -240,8 +448,9 @@ pub async fn handle_bridge_command<T: TelegramApi>(
                 if let Some(meta) = state.sessions.lock().await.get_mut(&sid) {
                     meta.apply_config_options(res.config_options);
                 }
-                send_html(
+                send_ephemeral_html(
                     state,
+                    &binding,
                     chat_id,
                     thread_id,
                     Some(msg.message_id),
@@ -250,6 +459,7 @@ pub async fn handle_bridge_command<T: TelegramApi>(
                         escape_html(args)
                     ),
                     None,
+                    EphemeralKind::Confirmation,
                 )
                 .await?;
                 return Ok(CommandDispatch::Handled);
@@ -273,24 +483,28 @@ pub async fn handle_bridge_command<T: TelegramApi>(
                         escape_html(&o.name),
                         escape_html(&o.current_value)
                     );
-                    send_html(
+                    send_ephemeral_html(
                         state,
+                        &binding,
                         chat_id,
                         thread_id,
                         Some(msg.message_id),
                         &txt,
                         Some(markup),
+                        EphemeralKind::Picker,
                     )
                     .await?;
                 }
                 _ => {
-                    send_html(
+                    send_ephemeral_html(
                         state,
+                        &binding,
                         chat_id,
                         thread_id,
                         Some(msg.message_id),
                         &format!("ℹ️ No interactive choices exposed for <code>{config_id}</code>."),
                         None,
+                        EphemeralKind::Confirmation,
                     )
                     .await?;
                 }
@@ -307,21 +521,24 @@ pub async fn handle_bridge_command<T: TelegramApi>(
             } else {
                 format_context_bar(0, 0)
             };
-            send_html(
+            send_ephemeral_html(
                 state,
+                &binding,
                 chat_id,
                 thread_id,
                 Some(msg.message_id),
                 &format!("<b>📊 Context Window</b>\n{bar}"),
                 None,
+                EphemeralKind::ReadOnlyCard,
             )
             .await?;
             Ok(CommandDispatch::Handled)
         }
         "cwd" => {
             if args.is_empty() {
-                send_html(
+                send_ephemeral_html(
                     state,
+                    &binding,
                     chat_id,
                     thread_id,
                     Some(msg.message_id),
@@ -330,6 +547,7 @@ pub async fn handle_bridge_command<T: TelegramApi>(
                         escape_html(&binding.cwd)
                     ),
                     None,
+                    EphemeralKind::ReadOnlyCard,
                 )
                 .await?;
             } else {
@@ -340,8 +558,9 @@ pub async fn handle_bridge_command<T: TelegramApi>(
                     state.sessions.lock().await.remove(&old_sid);
                 }
                 state.storage.save_binding(&binding)?;
-                send_html(
+                send_ephemeral_html(
                     state,
+                    &binding,
                     chat_id,
                     thread_id,
                     Some(msg.message_id),
@@ -350,6 +569,7 @@ pub async fn handle_bridge_command<T: TelegramApi>(
                         escape_html(&binding.cwd)
                     ),
                     None,
+                    EphemeralKind::Confirmation,
                 )
                 .await?;
             }
@@ -362,13 +582,15 @@ pub async fn handle_bridge_command<T: TelegramApi>(
                 } else {
                     binding.extra_dirs.join(", ")
                 };
-                send_html(
+                send_ephemeral_html(
                     state,
+                    &binding,
                     chat_id,
                     thread_id,
                     Some(msg.message_id),
                     &format!("📁 <b>Extra Dirs:</b> <code>{}</code>", escape_html(&list)),
                     None,
+                    EphemeralKind::ReadOnlyCard,
                 )
                 .await?;
             } else {
@@ -381,8 +603,9 @@ pub async fn handle_bridge_command<T: TelegramApi>(
                     let _ = state.acp.close_session(&old_sid).await;
                 }
                 state.storage.save_binding(&binding)?;
-                send_html(
+                send_ephemeral_html(
                     state,
+                    &binding,
                     chat_id,
                     thread_id,
                     Some(msg.message_id),
@@ -391,6 +614,7 @@ pub async fn handle_bridge_command<T: TelegramApi>(
                         escape_html(&target_s)
                     ),
                     None,
+                    EphemeralKind::Confirmation,
                 )
                 .await?;
             }
@@ -398,8 +622,9 @@ pub async fn handle_bridge_command<T: TelegramApi>(
         }
         "verbose" => {
             if args.is_empty() {
-                send_html(
+                send_ephemeral_html(
                     state,
+                    &binding,
                     chat_id,
                     thread_id,
                     Some(msg.message_id),
@@ -408,13 +633,15 @@ pub async fn handle_bridge_command<T: TelegramApi>(
                         binding.verbosity.as_str()
                     ),
                     None,
+                    EphemeralKind::ReadOnlyCard,
                 )
                 .await?;
             } else {
                 binding.verbosity = Verbosity::from_str(args)?;
                 state.storage.save_binding(&binding)?;
-                send_html(
+                send_ephemeral_html(
                     state,
+                    &binding,
                     chat_id,
                     thread_id,
                     Some(msg.message_id),
@@ -423,6 +650,7 @@ pub async fn handle_bridge_command<T: TelegramApi>(
                         binding.verbosity.as_str()
                     ),
                     None,
+                    EphemeralKind::Confirmation,
                 )
                 .await?;
             }
@@ -430,8 +658,9 @@ pub async fn handle_bridge_command<T: TelegramApi>(
         }
         "table" => {
             if args.is_empty() {
-                send_html(
+                send_ephemeral_html(
                     state,
+                    &binding,
                     chat_id,
                     thread_id,
                     Some(msg.message_id),
@@ -440,13 +669,15 @@ pub async fn handle_bridge_command<T: TelegramApi>(
                         binding.table_mode.as_str()
                     ),
                     None,
+                    EphemeralKind::ReadOnlyCard,
                 )
                 .await?;
             } else {
                 binding.table_mode = TableMode::from_str(args)?;
                 state.storage.save_binding(&binding)?;
-                send_html(
+                send_ephemeral_html(
                     state,
+                    &binding,
                     chat_id,
                     thread_id,
                     Some(msg.message_id),
@@ -455,6 +686,7 @@ pub async fn handle_bridge_command<T: TelegramApi>(
                         binding.table_mode.as_str()
                     ),
                     None,
+                    EphemeralKind::Confirmation,
                 )
                 .await?;
             }
@@ -472,8 +704,9 @@ pub async fn handle_bridge_command<T: TelegramApi>(
                         InlineKeyboardButton::callback("⚡ Full Access", "cb:perm_policy:full"),
                     ]],
                 };
-                send_html(
+                send_ephemeral_html(
                     state,
+                    &binding,
                     chat_id,
                     thread_id,
                     Some(msg.message_id),
@@ -482,13 +715,15 @@ pub async fn handle_bridge_command<T: TelegramApi>(
                         binding.permission_policy.as_str()
                     ),
                     Some(markup),
+                    EphemeralKind::Picker,
                 )
                 .await?;
             } else {
                 let policy = PermissionPolicy::from_str(args)?;
                 apply_permission_policy(state, &mut binding, policy, user_id).await?;
-                send_html(
+                send_ephemeral_html(
                     state,
+                    &binding,
                     chat_id,
                     thread_id,
                     Some(msg.message_id),
@@ -497,12 +732,15 @@ pub async fn handle_bridge_command<T: TelegramApi>(
                         policy.as_str()
                     ),
                     None,
+                    EphemeralKind::Confirmation,
                 )
                 .await?;
             }
             Ok(CommandDispatch::Handled)
         }
         "diff" => {
+            track_and_prune_message(state, chat_id, thread_key, msg.message_id, "user", false)
+                .await;
             let diff_args: Vec<&str> = if args.is_empty() {
                 vec!["diff"]
             } else {
@@ -550,7 +788,7 @@ pub async fn handle_bridge_command<T: TelegramApi>(
                     None,
                 )
                 .await?;
-                state
+                let doc_msg = state
                     .tg
                     .send_document(
                         chat_id,
@@ -561,6 +799,15 @@ pub async fn handle_bridge_command<T: TelegramApi>(
                         Some("Full git diff patch"),
                     )
                     .await?;
+                track_and_prune_message(
+                    state,
+                    chat_id,
+                    thread_key,
+                    doc_msg.message_id,
+                    "assistant",
+                    false,
+                )
+                .await;
             } else {
                 let body = format!(
                     "<b>📝 Git Diff</b>\n<pre><code class=\"language-diff\">{}</code></pre>",
@@ -572,13 +819,15 @@ pub async fn handle_bridge_command<T: TelegramApi>(
         }
         "project" | "topic" => {
             if args.is_empty() {
-                send_html(
+                send_ephemeral_html(
                     state,
+                    &binding,
                     chat_id,
                     thread_id,
                     Some(msg.message_id),
                     "Usage: <code>/project &lt;name_or_path&gt; [path]</code>",
                     None,
+                    EphemeralKind::ReadOnlyCard,
                 )
                 .await?;
                 return Ok(CommandDispatch::Handled);
@@ -624,9 +873,9 @@ pub async fn handle_bridge_command<T: TelegramApi>(
                 None,
             )
             .await;
-            let _bot_user = state.bot_username.lock().await.clone();
-            send_html(
+            send_ephemeral_html(
                 state,
+                &binding,
                 chat_id,
                 thread_id,
                 Some(msg.message_id),
@@ -637,101 +886,112 @@ pub async fn handle_bridge_command<T: TelegramApi>(
                     escape_html(&target_cwd)
                 ),
                 None,
+                EphemeralKind::Confirmation,
             )
             .await?;
             Ok(CommandDispatch::Handled)
         }
         "rename" => {
-            let Some(tid) = thread_id else {
-                send_html(
+            if let Some(tid) = thread_id {
+                if args.trim().is_empty() {
+                    let markup = InlineKeyboardMarkup {
+                        inline_keyboard: vec![vec![InlineKeyboardButton::callback(
+                            "❌ Cancel",
+                            "cb:rename_cancel",
+                        )]],
+                    };
+                    let prompt_msg = send_ephemeral_html(
+                        state,
+                        &binding,
+                        chat_id,
+                        thread_id,
+                        Some(msg.message_id),
+                        "<p>✏️ <b>Rename Topic</b><br/>Send the new topic name as your next message.</p>",
+                        Some(markup),
+                        EphemeralKind::Picker,
+                    )
+                    .await?;
+                    state.awaiting_rename.lock().await.insert(
+                        (chat_id, thread_key),
+                        AwaitingRename {
+                            target_thread_id: tid,
+                            prompt_msg_id: prompt_msg.message_id,
+                            trigger_msg_id: Some(msg.message_id),
+                            started_at: Instant::now(),
+                        },
+                    );
+                    return Ok(CommandDispatch::Handled);
+                }
+                let clean = apply_topic_rename(state, chat_id, tid, args, user_id).await?;
+                send_ephemeral_html(
                     state,
+                    &binding,
                     chat_id,
                     thread_id,
                     Some(msg.message_id),
-                    "ℹ️ Run <code>/rename &lt;name&gt;</code> inside a project topic.",
+                    &format!("✅ Topic renamed to <b>{}</b>", escape_html(&clean)),
                     None,
-                )
-                .await?;
-                return Ok(CommandDispatch::Handled);
-            };
-            let new_name: String = args.trim().chars().take(128).collect();
-            if new_name.is_empty() {
-                send_html(
-                    state,
-                    chat_id,
-                    thread_id,
-                    Some(msg.message_id),
-                    "Usage: <code>/rename &lt;name&gt;</code>",
-                    None,
+                    EphemeralKind::Confirmation,
                 )
                 .await?;
                 return Ok(CommandDispatch::Handled);
             }
-            state
-                .tg
-                .edit_forum_topic(chat_id, tid, Some(&new_name), None)
+            if let Some((tid_s, rest)) = args.trim().split_once(char::is_whitespace)
+                && let Ok(target_tid) = tid_s.parse::<i64>()
+                && target_tid > 0
+                && !rest.trim().is_empty()
+            {
+                let clean = apply_topic_rename(state, chat_id, target_tid, rest, user_id).await?;
+                send_ephemeral_html(
+                    state,
+                    &binding,
+                    chat_id,
+                    thread_id,
+                    Some(msg.message_id),
+                    &format!(
+                        "✅ Topic #<code>{target_tid}</code> renamed to <b>{}</b>",
+                        escape_html(&clean)
+                    ),
+                    None,
+                    EphemeralKind::Confirmation,
+                )
                 .await?;
-            binding.topic_name = Some(new_name.clone());
-            binding.topic_name_implicit = false;
-            state.storage.save_binding(&binding)?;
-            send_html(
+                return Ok(CommandDispatch::Handled);
+            }
+            send_ephemeral_html(
                 state,
+                &binding,
                 chat_id,
                 thread_id,
                 Some(msg.message_id),
-                &format!("✅ Topic renamed to <b>{}</b>", escape_html(&new_name)),
+                "ℹ️ Run <code>/rename &lt;name&gt;</code> inside a topic, or <code>/rename &lt;thread_id&gt; &lt;name&gt;</code> from General (use <code>/topics</code> to view IDs).",
                 None,
+                EphemeralKind::ReadOnlyCard,
             )
             .await?;
             Ok(CommandDispatch::Handled)
         }
         "deltopic" => {
             let Some(tid) = thread_id else {
-                send_html(
+                send_ephemeral_html(
                     state,
+                    &binding,
                     chat_id,
                     thread_id,
                     Some(msg.message_id),
                     "ℹ️ Run <code>/deltopic</code> inside a project topic to delete it.",
                     None,
+                    EphemeralKind::ReadOnlyCard,
                 )
                 .await?;
                 return Ok(CommandDispatch::Handled);
             };
-            if let Some(turn) = state
-                .active_turns
-                .lock()
-                .await
-                .get(&(chat_id, thread_key))
-                .cloned()
-            {
-                turn.cancel_requested.store(true, Ordering::SeqCst);
-                let _ = state.acp.cancel(&turn.session_id).await;
-                state
-                    .permissions
-                    .cancel_for_session(state.tg.as_ref(), &state.acp, &turn.session_id)
-                    .await;
-            }
-            if let Some(sid) = binding.session_id.take() {
-                let _ = state.acp.close_session(&sid).await;
-                state.sessions.lock().await.remove(&sid);
-            }
-            state
-                .binding_sessions
-                .lock()
-                .await
-                .remove(&(chat_id, thread_key));
-            state.storage.delete_binding(chat_id, thread_key)?;
-            let _ = state.storage.record_audit(
-                user_id,
-                chat_id,
-                "project_topic_delete",
-                &format!("thread={tid}"),
-            );
-            state.tg.delete_forum_topic(chat_id, tid).await?;
+            apply_topic_delete(state, chat_id, tid, user_id).await?;
             Ok(CommandDispatch::Handled)
         }
         "file" => {
+            track_and_prune_message(state, chat_id, thread_key, msg.message_id, "user", false)
+                .await;
             if args.is_empty() {
                 send_html(
                     state,
@@ -750,7 +1010,7 @@ pub async fn handle_bridge_command<T: TelegramApi>(
             }
             let path = resolve_export_path(Path::new(&binding.cwd), path_arg)?;
             let cap = format!("<code>{}</code>", escape_html(&path.to_string_lossy()));
-            crate::ipc::deliver_file_to_telegram(
+            let (sent_mid, _, _) = crate::ipc::deliver_file_to_telegram(
                 &*state.tg,
                 chat_id,
                 thread_id,
@@ -762,9 +1022,12 @@ pub async fn handle_bridge_command<T: TelegramApi>(
                 state.config.storage.max_send_file_mb,
             )
             .await?;
+            track_and_prune_message(state, chat_id, thread_key, sent_mid, "assistant", false).await;
             Ok(CommandDispatch::Handled)
         }
         "shell" => {
+            track_and_prune_message(state, chat_id, thread_key, msg.message_id, "user", false)
+                .await;
             if args.is_empty() {
                 send_html(
                     state,
@@ -806,17 +1069,49 @@ pub async fn handle_bridge_command<T: TelegramApi>(
             Ok(CommandDispatch::Handled)
         }
         "status" => {
-            let (model_lbl, mode_lbl) = if let Some(sid) = &binding.session_id {
+            let (model_lbl, effort_lbl, mode_lbl) = if let Some(sid) = &binding.session_id {
                 let guard = state.sessions.lock().await;
                 guard
                     .get(sid)
-                    .map(|m| (m.display_model().to_owned(), m.display_mode().to_owned()))
-                    .unwrap_or_else(|| ("default".to_owned(), "default".to_owned()))
+                    .map(|m| {
+                        (
+                            m.display_model().to_owned(),
+                            m.display_effort().map(ToOwned::to_owned),
+                            m.display_mode().to_owned(),
+                        )
+                    })
+                    .unwrap_or_else(|| ("default".to_owned(), None, "default".to_owned()))
             } else {
-                ("none".to_owned(), "default".to_owned())
+                ("none".to_owned(), None, "default".to_owned())
             };
-            let txt = collect_host_status(&state.acp, &binding, &model_lbl, &mode_lbl).await;
-            send_html(state, chat_id, thread_id, Some(msg.message_id), &txt, None).await?;
+            let auto_del = effective_auto_delete_secs(state, &binding);
+            let msg_limit = effective_max_messages(state, &binding);
+            let msg_count = state
+                .storage
+                .count_topic_messages(chat_id, thread_key)
+                .unwrap_or(0);
+            let txt = collect_host_status(
+                &state.acp,
+                &binding,
+                &model_lbl,
+                effort_lbl.as_deref(),
+                &mode_lbl,
+                auto_del,
+                msg_count,
+                msg_limit,
+            )
+            .await;
+            send_ephemeral_html(
+                state,
+                &binding,
+                chat_id,
+                thread_id,
+                Some(msg.message_id),
+                &txt,
+                None,
+                EphemeralKind::ReadOnlyCard,
+            )
+            .await?;
             Ok(CommandDispatch::Handled)
         }
         "mcp" | "plugins" | "usage" => {
@@ -840,7 +1135,17 @@ pub async fn handle_bridge_command<T: TelegramApi>(
                 let clipped: String = out.chars().take(3400).collect();
                 format!("<b>{title}</b>\n<pre>{}</pre>", escape_html(clipped.trim()))
             };
-            send_html(state, chat_id, thread_id, Some(msg.message_id), &html, None).await?;
+            send_ephemeral_html(
+                state,
+                &binding,
+                chat_id,
+                thread_id,
+                Some(msg.message_id),
+                &html,
+                None,
+                EphemeralKind::ReadOnlyCard,
+            )
+            .await?;
             Ok(CommandDispatch::Handled)
         }
         "audit" => {
@@ -862,8 +1167,9 @@ pub async fn handle_bridge_command<T: TelegramApi>(
             } else {
                 lines.join("\n")
             };
-            send_html(
+            send_ephemeral_html(
                 state,
+                &binding,
                 chat_id,
                 thread_id,
                 Some(msg.message_id),
@@ -872,6 +1178,7 @@ pub async fn handle_bridge_command<T: TelegramApi>(
                     escape_html(&body)
                 ),
                 None,
+                EphemeralKind::ReadOnlyCard,
             )
             .await?;
             Ok(CommandDispatch::Handled)
@@ -907,6 +1214,63 @@ pub async fn handle_bridge_command<T: TelegramApi>(
             Ok(CommandDispatch::ForwardToAgy(prompt_line))
         }
     }
+}
+
+async fn has_native_command<T>(
+    state: &EngineState<T>,
+    session_id: Option<&str>,
+    target: &str,
+) -> bool {
+    if let Some(sid) = session_id {
+        let guard = state.sessions.lock().await;
+        if let Some(meta) = guard.get(sid)
+            && meta
+                .available_commands
+                .iter()
+                .any(|c| normalize_tg_command_name(&c.name) == target || c.name == target)
+        {
+            return true;
+        }
+    }
+    state
+        .known_agy_commands
+        .lock()
+        .await
+        .iter()
+        .any(|c| normalize_tg_command_name(&c.name) == target || c.name == target)
+}
+
+fn parse_autodelete_arg(raw: &str) -> Result<u64, AppError> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if matches!(trimmed.as_str(), "off" | "disable" | "none" | "0") {
+        return Ok(0);
+    }
+    let clean = trimmed.trim_end_matches('s');
+    let secs = clean
+        .parse::<u64>()
+        .map_err(|_| AppError::Config(format!("invalid auto-delete duration: {raw}")))?;
+    if secs > 3600 {
+        return Err(AppError::Config(
+            "auto-delete duration max is 3600s".to_owned(),
+        ));
+    }
+    Ok(secs)
+}
+
+fn parse_msglimit_arg(raw: &str) -> Result<usize, AppError> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if matches!(trimmed.as_str(), "off" | "unlimited" | "none" | "0") {
+        return Ok(0);
+    }
+    let cap = trimmed
+        .parse::<usize>()
+        .map_err(|_| AppError::Config(format!("invalid message limit: {raw}")))?;
+    if !(10..=10_000).contains(&cap) {
+        return Err(AppError::Config(
+            "message limit must be 0 (unlimited) or between 10 and 10000".to_owned(),
+        ));
+    }
+    Ok(cap)
 }
 
 fn resolve_dir_path(base: &Path, input: &str) -> Result<std::path::PathBuf, AppError> {

@@ -162,3 +162,5 @@ If one task fails verification 3x in a row, **STOP** and split the task or re-ev
 | 2026-11-23 | Panic in turn locked chat permanently in `Queued` | Uncaught worker panic | RAII `WorkerGuard` + `tokio::spawn` recovery + E2E test | Yes (`turn_runner.rs`) |
 | 2026-11-23 | Preview elapsed timer caused 429 loop & 186s stall | Non-deterministic preview hash & blocking sleep | Semantic hash, `edit_message_preview`, `chat_backoff_until` | Yes (`streamer.rs`, `api.rs`) |
 | 2026-11-23 | Tables rendered as ASCII/cards & `agy` couldn't send files | Missing Bot API 10.5 Rich Messages, Topic Sidebar & MCP file bridge | Native `<table bordered striped>`, 100% `rich_message`, `setMySettings` topics, `mcp-bridge` + IPC | Yes (this milestone) |
+| 2026-11-25 | Windows PowerShell UTF-8 pipe mangling & NUL byte literal | CP1252 stdin & non-raw Python string | Base64-encode scratch Python scripts & use raw strings `r'''...'''` | Yes (workflow + check) |
+| 2026-11-25 | `mcp_telegram_bridge` blocked by permission card in `auto` mode | Unrecognized MCP tool title in `router.rs` | Auto-approve `mcp_telegram_bridge_*` unless policy is `interactive` | Yes (`router.rs`) |

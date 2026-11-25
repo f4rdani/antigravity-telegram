@@ -8,6 +8,11 @@ text_burst_debounce_ms = 500
 enable_private_topics = true
 allow_user_create_topics = true
 enable_topic_sidebar = true
+auto_delete_secs = 10
+auto_delete_user_commands = true
+max_messages_per_topic = 100
+use_rich_drafts = true
+draft_edit_interval_ms = 650
 
 [agy]
 binary = "/data/home/.local/bin/agy"

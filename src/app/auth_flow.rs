@@ -39,7 +39,7 @@ pub async fn load_binding<T: TelegramApi>(
     )
 }
 
-pub async fn send_html<T: TelegramApi>(
+pub async fn send_html<T: TelegramApi + 'static>(
     state: &EngineState<T>,
     chat_id: i64,
     thread_id: Option<i64>,
@@ -47,6 +47,32 @@ pub async fn send_html<T: TelegramApi>(
     html: &str,
     markup: Option<InlineKeyboardMarkup>,
 ) -> Result<Message, AppError> {
+    let sent_msgs = send_html_raw(state, chat_id, thread_id, reply_to, html, markup).await?;
+    let thread_key = thread_id.unwrap_or(0);
+    for m in &sent_msgs {
+        let _ = state.storage.record_topic_message(
+            chat_id,
+            thread_key,
+            m.message_id,
+            "assistant",
+            false,
+        );
+    }
+    crate::app::ephemeral::prune_topic_if_needed(state, chat_id, thread_key).await;
+    sent_msgs
+        .into_iter()
+        .next()
+        .ok_or_else(|| AppError::Config("empty message".to_owned()))
+}
+
+pub async fn send_html_raw<T: TelegramApi>(
+    state: &EngineState<T>,
+    chat_id: i64,
+    thread_id: Option<i64>,
+    reply_to: Option<i64>,
+    html: &str,
+    markup: Option<InlineKeyboardMarkup>,
+) -> Result<Vec<Message>, AppError> {
     let blocks = normalize_html_to_rich_blocks(html);
     let chunks = chunk_rich_blocks(&blocks, RICH_MAX_CHARS, RICH_MAX_BLOCKS);
     let chunks = if chunks.is_empty() {
@@ -64,7 +90,7 @@ pub async fn send_html<T: TelegramApi>(
         allow_sending_without_reply: Some(true),
     });
     let last_idx = chunks.len() - 1;
-    let mut first_msg = None;
+    let mut sent_msgs = Vec::with_capacity(chunks.len());
     for (idx, chunk) in chunks.into_iter().enumerate() {
         let mk = if idx == last_idx {
             markup.clone()
@@ -81,11 +107,9 @@ pub async fn send_html<T: TelegramApi>(
                 reply_markup: mk,
             })
             .await?;
-        if first_msg.is_none() {
-            first_msg = Some(sent);
-        }
+        sent_msgs.push(sent);
     }
-    first_msg.ok_or_else(|| AppError::Config("empty message".to_owned()))
+    Ok(sent_msgs)
 }
 
 pub async fn build_session_mcp_servers<T>(
@@ -188,7 +212,7 @@ pub async fn register_new_session_meta<T: TelegramApi>(
     Ok(sid)
 }
 
-pub async fn send_auth_required_card<T: TelegramApi>(
+pub async fn send_auth_required_card<T: TelegramApi + 'static>(
     state: &EngineState<T>,
     chat_id: i64,
     thread_id: Option<i64>,
@@ -213,7 +237,7 @@ pub async fn send_auth_required_card<T: TelegramApi>(
     Ok(())
 }
 
-pub async fn send_verification_required_card<T: TelegramApi>(
+pub async fn send_verification_required_card<T: TelegramApi + 'static>(
     state: &EngineState<T>,
     chat_id: i64,
     thread_id: Option<i64>,
@@ -270,6 +294,15 @@ pub async fn send_verification_required_card<T: TelegramApi>(
             .await
             .is_ok()
     {
+        crate::app::ephemeral::track_and_prune_message(
+            state,
+            chat_id,
+            thread_id.unwrap_or(0),
+            mid,
+            "assistant",
+            false,
+        )
+        .await;
         return Ok(());
     }
 
@@ -277,7 +310,7 @@ pub async fn send_verification_required_card<T: TelegramApi>(
     Ok(())
 }
 
-pub async fn start_google_login<T: TelegramApi>(
+pub async fn start_google_login<T: TelegramApi + 'static>(
     state: &EngineState<T>,
     chat_id: i64,
     thread_id: Option<i64>,
@@ -322,7 +355,7 @@ pub async fn start_google_login<T: TelegramApi>(
     Ok(())
 }
 
-pub async fn handle_auth_code_input<T: TelegramApi>(
+pub async fn handle_auth_code_input<T: TelegramApi + 'static>(
     state: &EngineState<T>,
     msg: &Message,
     code_input: &str,
