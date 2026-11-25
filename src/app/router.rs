@@ -83,6 +83,49 @@ impl<T: TelegramApi + 'static> BotEngine<T> {
                             }
                         };
                         if let Some((chat_id, thread_key)) = binding_target {
+                            let is_bridge_mcp = params
+                                .tool_call
+                                .title
+                                .contains("mcp_telegram_bridge_telegram_send_file")
+                                || params
+                                    .tool_call
+                                    .title
+                                    .contains("mcp_telegram_bridge_telegram_send_media_group");
+                            let auto_approve = if is_bridge_mcp {
+                                matches!(
+                                    load_binding(&state, chat_id, thread_key).await,
+                                    Ok(b) if b.permission_policy != crate::config::PermissionPolicy::Interactive
+                                )
+                            } else {
+                                false
+                            };
+                            if auto_approve {
+                                let option_id = params
+                                    .options
+                                    .iter()
+                                    .find(|o| {
+                                        let k = o.kind.to_ascii_lowercase();
+                                        !k.contains("reject") && !k.contains("deny")
+                                    })
+                                    .map(|o| o.option_id.clone())
+                                    .unwrap_or_else(|| "allow".to_owned());
+                                let _ = state
+                                    .acp
+                                    .respond_permission(
+                                        rpc_id,
+                                        crate::acp::protocol::PermissionOutcome::Selected {
+                                            option_id,
+                                        },
+                                    )
+                                    .await;
+                                let _ = state.storage.record_audit(
+                                    0,
+                                    chat_id,
+                                    "auto_approved_mcp_bridge",
+                                    &params.tool_call.title,
+                                );
+                                continue;
+                            }
                             let thread_id = if thread_key == 0 {
                                 None
                             } else {
