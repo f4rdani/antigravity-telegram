@@ -8,7 +8,7 @@ use crate::app::auth_flow::{
 };
 use crate::app::commands::build_bot_commands;
 use crate::app::ephemeral::track_and_prune_message;
-use crate::app::state::{ActiveTurnEntry, EngineState, QueuedPrompt, SessionMeta};
+use crate::app::state::{ActiveTurnEntry, EngineState, QueuedPrompt};
 use crate::error::AppError;
 use crate::markdown::rich::normalize_html_to_rich_html;
 use crate::markdown::{RenderOptions, escape_html};
@@ -20,81 +20,177 @@ use crate::telegram::types::{
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::mpsc;
 use tokio::time::{Duration, interval, sleep};
-use tracing::error;
+use tracing::{error, warn};
 
-struct WorkerGuard<T: TelegramApi + 'static> {
+pub struct TopicWorkerGuard<T: TelegramApi + 'static> {
     state: Arc<EngineState<T>>,
-    notify: Arc<Notify>,
     chat_id: i64,
     thread_key: i64,
+    is_group: bool,
     armed: bool,
 }
 
-impl<T: TelegramApi + 'static> WorkerGuard<T> {
-    fn new(state: Arc<EngineState<T>>, notify: Arc<Notify>, chat_id: i64, thread_key: i64) -> Self {
+impl<T: TelegramApi + 'static> TopicWorkerGuard<T> {
+    pub fn new(state: Arc<EngineState<T>>, chat_id: i64, thread_key: i64, is_group: bool) -> Self {
         Self {
             state,
-            notify,
             chat_id,
             thread_key,
+            is_group,
             armed: true,
         }
     }
 
-    fn disarm(&mut self) {
+    pub fn disarm(&mut self) {
         self.armed = false;
     }
 }
 
-impl<T: TelegramApi + 'static> Drop for WorkerGuard<T> {
+impl<T: TelegramApi + 'static> Drop for TopicWorkerGuard<T> {
     fn drop(&mut self) {
         if !self.armed {
             return;
         }
         let state = Arc::clone(&self.state);
-        let notify = Arc::clone(&self.notify);
         let chat_id = self.chat_id;
         let thread_key = self.thread_key;
+        let is_group = self.is_group;
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
-                state
+                let stale = state
                     .active_turns
                     .lock()
                     .await
                     .remove(&(chat_id, thread_key));
-                state
-                    .active_workers
-                    .lock()
-                    .await
-                    .remove(&(chat_id, thread_key));
-                notify.notify_waiters();
+                if let Some(turn) = stale {
+                    let _ = state.acp.cancel(&turn.session_id).await;
+                    state
+                        .permissions
+                        .cancel_for_session(state.tg.as_ref(), &state.acp, &turn.session_id)
+                        .await;
+                }
+                release_worker_or_drain_queue(&state, chat_id, thread_key, is_group).await;
             });
         }
     }
 }
 
+pub fn spawn_turn_worker<T: TelegramApi + 'static>(
+    state: Arc<EngineState<T>>,
+    chat_id: i64,
+    thread_id: Option<i64>,
+    thread_key: i64,
+    is_group: bool,
+    first: QueuedPrompt,
+) {
+    tokio::spawn(async move {
+        run_turn_worker(state, chat_id, thread_id, thread_key, is_group, first).await;
+    });
+}
+
+pub async fn release_worker_or_drain_queue<T: TelegramApi + 'static>(
+    state: &Arc<EngineState<T>>,
+    chat_id: i64,
+    thread_key: i64,
+    is_group: bool,
+) {
+    let next = {
+        let mut workers = state.active_workers.lock().await;
+        let mut qmap = state.queued_prompts.lock().await;
+        if let Some(item) = qmap
+            .get_mut(&(chat_id, thread_key))
+            .and_then(VecDeque::pop_front)
+        {
+            if qmap
+                .get(&(chat_id, thread_key))
+                .is_some_and(VecDeque::is_empty)
+            {
+                qmap.remove(&(chat_id, thread_key));
+            }
+            Some(item)
+        } else {
+            state
+                .active_turns
+                .lock()
+                .await
+                .remove(&(chat_id, thread_key));
+            workers.remove(&(chat_id, thread_key));
+            None
+        }
+    };
+    if let Some(item) = next {
+        let thread_id = item.thread_id.or(if thread_key == 0 {
+            None
+        } else {
+            Some(thread_key)
+        });
+        spawn_turn_worker(
+            Arc::clone(state),
+            chat_id,
+            thread_id,
+            thread_key,
+            is_group,
+            item,
+        );
+    } else {
+        state.turn_done_notify.notify_waiters();
+    }
+}
+
 pub async fn run_turn_worker<T: TelegramApi + 'static>(
     state: Arc<EngineState<T>>,
-    notify: Arc<Notify>,
     chat_id: i64,
     thread_id: Option<i64>,
     thread_key: i64,
     is_group: bool,
     mut current: QueuedPrompt,
 ) {
-    let mut guard = WorkerGuard::new(Arc::clone(&state), Arc::clone(&notify), chat_id, thread_key);
+    let mut guard = TopicWorkerGuard::new(Arc::clone(&state), chat_id, thread_key, is_group);
     loop {
         let reply_to = current.reply_to;
+        let cur_tid = current.thread_id.or(thread_id);
         let st = Arc::clone(&state);
         let join = tokio::spawn(async move {
-            execute_single_turn(&st, chat_id, thread_id, thread_key, is_group, &current).await
+            execute_single_turn(&st, chat_id, cur_tid, thread_key, is_group, &current).await
         });
         match join.await {
             Ok(Ok(())) => {}
             Ok(Err(e)) => {
                 error!(error = %e, chat_id, thread_key, "turn execution error");
+                let stale = state
+                    .active_turns
+                    .lock()
+                    .await
+                    .remove(&(chat_id, thread_key));
+                if let Some(turn) = stale {
+                    let _ = state.acp.cancel(&turn.session_id).await;
+                    state
+                        .permissions
+                        .cancel_for_session(state.tg.as_ref(), &state.acp, &turn.session_id)
+                        .await;
+                }
+                let clean = state.redactor.redact(&e.to_string());
+                let markup = InlineKeyboardMarkup {
+                    inline_keyboard: vec![vec![InlineKeyboardButton::callback(
+                        "🔄 Retry Last Prompt",
+                        "cb:retry",
+                    )]],
+                };
+                let _ = send_html(
+                    &state,
+                    chat_id,
+                    cur_tid,
+                    reply_to,
+                    &format!(
+                        "❌ <b>Turn Error:</b>
+<code>{}</code>",
+                        escape_html(&clean)
+                    ),
+                    Some(markup),
+                )
+                .await;
             }
             Err(join_err) => {
                 error!(error = %join_err, chat_id, thread_key, "turn task panicked or aborted");
@@ -113,7 +209,7 @@ pub async fn run_turn_worker<T: TelegramApi + 'static>(
                 let _ = send_html(
                     &state,
                     chat_id,
-                    thread_id,
+                    cur_tid,
                     reply_to,
                     "❌ <b>Internal turn error</b> (recovered; chat unlocked).",
                     None,
@@ -128,6 +224,12 @@ pub async fn run_turn_worker<T: TelegramApi + 'static>(
                 .get_mut(&(chat_id, thread_key))
                 .and_then(VecDeque::pop_front)
             {
+                if qmap
+                    .get(&(chat_id, thread_key))
+                    .is_some_and(VecDeque::is_empty)
+                {
+                    qmap.remove(&(chat_id, thread_key));
+                }
                 Some(item)
             } else {
                 state
@@ -143,7 +245,7 @@ pub async fn run_turn_worker<T: TelegramApi + 'static>(
             Some(item) => current = item,
             None => {
                 guard.disarm();
-                notify.notify_waiters();
+                state.turn_done_notify.notify_waiters();
                 break;
             }
         }
@@ -173,7 +275,7 @@ async fn execute_single_turn<T: TelegramApi + 'static>(
     }
     state.storage.save_binding(&binding)?;
 
-    let session_id = match ensure_session_for_binding(state, &mut binding).await {
+    let mut session_id = match ensure_session_for_binding(state, &mut binding).await {
         Ok(sid) => sid,
         Err(AppError::AuthRequired) => {
             send_auth_required_card(state, chat_id, thread_id, item.reply_to).await?;
@@ -181,6 +283,12 @@ async fn execute_single_turn<T: TelegramApi + 'static>(
         }
         Err(e) => {
             let clean = state.redactor.redact(&e.to_string());
+            let markup = InlineKeyboardMarkup {
+                inline_keyboard: vec![vec![InlineKeyboardButton::callback(
+                    "🔄 Retry Last Prompt",
+                    "cb:retry",
+                )]],
+            };
             send_html(
                 state,
                 chat_id,
@@ -190,7 +298,7 @@ async fn execute_single_turn<T: TelegramApi + 'static>(
                     "❌ <b>Session Error:</b>\n<code>{}</code>",
                     escape_html(&clean)
                 ),
-                None,
+                Some(markup),
             )
             .await?;
             return Ok(());
@@ -211,20 +319,6 @@ async fn execute_single_turn<T: TelegramApi + 'static>(
         )
         .await;
 
-    let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
-    let cancel_flag = Arc::new(AtomicBool::new(false));
-    state.active_turns.lock().await.insert(
-        (chat_id, thread_key),
-        ActiveTurnEntry {
-            turn_id,
-            session_id: session_id.clone(),
-            placeholder_msg_id: streamer.placeholder_msg_id,
-            draft_id: streamer.draft_id,
-            event_tx: ev_tx,
-            cancel_requested: Arc::clone(&cancel_flag),
-        },
-    );
-
     let log_offset = state.acp.acp_log_offset().await;
     let log_path = state.acp.acp_log_path().await;
 
@@ -233,78 +327,136 @@ async fn execute_single_turn<T: TelegramApi + 'static>(
     } else {
         state.config.telegram.dm_edit_interval_ms
     });
-
-    let acp = Arc::clone(&state.acp);
-    let sid_for_prompt = session_id.clone();
-    let blocks = item.blocks.clone();
-    let prompt_fut = acp.prompt(&sid_for_prompt, blocks);
-    tokio::pin!(prompt_fut);
-
     let draft_interval =
         Duration::from_millis(state.config.telegram.draft_edit_interval_ms.max(200));
-    let mut typing_tick = interval(Duration::from_secs(4));
-    let mut flush_tick = interval(Duration::from_millis(500));
+
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let mut recovered = false;
     let prompt_result: Result<crate::acp::protocol::PromptResult, AppError>;
 
     loop {
-        tokio::select! {
-            res = &mut prompt_fut => {
-                prompt_result = res;
-                break;
-            }
-            Some(upd) = ev_rx.recv() => {
-                streamer.apply_update(upd);
-                if !state.permissions.has_pending_for_session(&session_id).await {
-                    streamer
-                        .flush_if_due(
-                            state.tg.as_ref(),
-                            chat_id,
-                            thread_id,
-                            binding.verbosity,
-                            min_edit_interval,
-                            draft_interval,
-                            turn_id,
-                        )
-                        .await;
+        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+        state.active_turns.lock().await.insert(
+            (chat_id, thread_key),
+            ActiveTurnEntry {
+                turn_id,
+                session_id: session_id.clone(),
+                placeholder_msg_id: streamer.placeholder_msg_id,
+                draft_id: streamer.draft_id,
+                event_tx: ev_tx,
+                cancel_requested: Arc::clone(&cancel_flag),
+            },
+        );
+
+        let acp = Arc::clone(&state.acp);
+        let sid_for_prompt = session_id.clone();
+        let blocks = item.blocks.clone();
+        let prompt_fut = acp.prompt(&sid_for_prompt, blocks);
+        tokio::pin!(prompt_fut);
+
+        let mut typing_tick = interval(Duration::from_secs(4));
+        let mut flush_tick = interval(Duration::from_millis(500));
+        let attempt_res: Result<crate::acp::protocol::PromptResult, AppError>;
+
+        loop {
+            tokio::select! {
+                res = &mut prompt_fut => {
+                    attempt_res = res;
+                    break;
                 }
-            }
-            _ = typing_tick.tick() => {
-                if !state.permissions.has_pending_for_session(&session_id).await {
-                    let _ = state.tg.send_chat_action(chat_id, thread_id, "typing").await;
+                Some(upd) = ev_rx.recv() => {
+                    streamer.apply_update(upd);
+                    if !state.permissions.has_pending_for_session(&session_id).await {
+                        streamer
+                            .flush_if_due(
+                                state.tg.as_ref(),
+                                chat_id,
+                                thread_id,
+                                binding.verbosity,
+                                min_edit_interval,
+                                draft_interval,
+                                turn_id,
+                            )
+                            .await;
+                    }
                 }
-            }
-            _ = flush_tick.tick() => {
-                if !state.permissions.has_pending_for_session(&session_id).await {
-                    streamer
-                        .flush_if_due(
-                            state.tg.as_ref(),
-                            chat_id,
-                            thread_id,
-                            binding.verbosity,
-                            min_edit_interval,
-                            draft_interval,
-                            turn_id,
-                        )
-                        .await;
+                _ = typing_tick.tick() => {
+                    if !state.permissions.has_pending_for_session(&session_id).await {
+                        let _ = state.tg.send_chat_action(chat_id, thread_id, "typing").await;
+                    }
+                }
+                _ = flush_tick.tick() => {
+                    if !state.permissions.has_pending_for_session(&session_id).await {
+                        streamer
+                            .flush_if_due(
+                                state.tg.as_ref(),
+                                chat_id,
+                                thread_id,
+                                binding.verbosity,
+                                min_edit_interval,
+                                draft_interval,
+                                turn_id,
+                            )
+                            .await;
+                    }
                 }
             }
         }
+
+        sleep(Duration::from_millis(50)).await;
+        while let Ok(upd) = ev_rx.try_recv() {
+            streamer.apply_update(upd);
+        }
+
+        state
+            .active_turns
+            .lock()
+            .await
+            .remove(&(chat_id, thread_key));
+        state
+            .permissions
+            .cancel_for_session(state.tg.as_ref(), &state.acp, &session_id)
+            .await;
+
+        let can_recover = match &attempt_res {
+            Err(e) => {
+                e.is_retryable_session_error()
+                    && !recovered
+                    && !cancel_flag.load(Ordering::SeqCst)
+                    && streamer.answer_text.is_empty()
+                    && streamer.thought_text.is_empty()
+                    && streamer.tools.is_empty()
+                    && !state.permissions.has_had_prompt(&session_id).await
+                    && !state.has_media_sent(chat_id, thread_key).await
+            }
+            Ok(_) => false,
+        };
+
+        if can_recover {
+            recovered = true;
+            warn!(
+                session_id = %session_id,
+                chat_id,
+                thread_key,
+                "attempting transparent ACP session recovery before output"
+            );
+            state.evict_session(&session_id).await;
+            match ensure_session_for_binding(state, &mut binding).await {
+                Ok(new_sid) => {
+                    session_id = new_sid;
+                    continue;
+                }
+                Err(recovery_err) => {
+                    prompt_result = Err(recovery_err);
+                    break;
+                }
+            }
+        }
+
+        prompt_result = attempt_res;
+        break;
     }
 
-    sleep(Duration::from_millis(50)).await;
-    while let Ok(upd) = ev_rx.try_recv() {
-        streamer.apply_update(upd);
-    }
-
-    state
-        .active_turns
-        .lock()
-        .await
-        .remove(&(chat_id, thread_key));
-    state
-        .permissions
-        .cancel_for_session(state.tg.as_ref(), &state.acp, &session_id)
-        .await;
     let had_prompt = state.permissions.take_had_prompt(&session_id).await;
     let had_media = state.take_media_sent(chat_id, thread_key).await;
     if (had_prompt || had_media)
@@ -365,6 +517,9 @@ async fn execute_single_turn<T: TelegramApi + 'static>(
             send_auth_required_card(state, chat_id, thread_id, item.reply_to).await?;
         }
         Err(e) => {
+            if e.is_retryable_session_error() {
+                state.evict_session(&session_id).await;
+            }
             let clean = state.redactor.redact(&e.to_string());
             let markup = InlineKeyboardMarkup {
                 inline_keyboard: vec![vec![InlineKeyboardButton::callback(
@@ -446,47 +601,54 @@ async fn execute_single_turn<T: TelegramApi + 'static>(
 
 pub async fn apply_meta_update<T: TelegramApi + 'static>(
     state: &Arc<EngineState<T>>,
+    acp_gen: u64,
     session_id: &str,
     update: &SessionUpdate,
 ) {
+    if acp_gen != state.acp.generation() {
+        return;
+    }
     let mut new_commands = None;
     let mut info_title_update = None;
     {
         let mut guard = state.sessions.lock().await;
-        let meta = guard
-            .entry(session_id.to_owned())
-            .or_insert_with(SessionMeta::default);
-        match update {
-            SessionUpdate::UsageUpdate { used, size } => {
-                meta.context_used = *used;
-                meta.context_size = *size;
-            }
-            SessionUpdate::CurrentModeUpdate { current_mode_id } => {
-                meta.mode_id = current_mode_id.clone();
-            }
-            SessionUpdate::ConfigOptionUpdate { config_options } => {
-                meta.apply_config_options(config_options.clone());
-            }
-            SessionUpdate::AvailableCommandsUpdate { commands } => {
-                meta.available_commands = commands.clone();
-                new_commands = Some(commands.clone());
-            }
-            SessionUpdate::SessionInfoUpdate {
-                title: Some(raw_title),
-            } => {
-                let clean: String = raw_title
-                    .split_whitespace()
-                    .collect::<Vec<_>>()
-                    .join(" ")
-                    .chars()
-                    .take(128)
-                    .collect();
-                if !clean.is_empty() {
-                    meta.title = clean.clone();
-                    info_title_update = Some(clean);
+        if let Some(meta) = guard.get_mut(session_id)
+            && meta.acp_gen == acp_gen
+        {
+            match update {
+                SessionUpdate::UsageUpdate { used, size } => {
+                    meta.context_used = *used;
+                    meta.context_size = *size;
                 }
+                SessionUpdate::CurrentModeUpdate { current_mode_id } => {
+                    meta.mode_id = current_mode_id.clone();
+                }
+                SessionUpdate::ConfigOptionUpdate { config_options } => {
+                    meta.apply_config_options(config_options.clone());
+                }
+                SessionUpdate::AvailableCommandsUpdate { commands } => {
+                    meta.available_commands = commands.clone();
+                    new_commands = Some(commands.clone());
+                }
+                SessionUpdate::SessionInfoUpdate {
+                    title: Some(raw_title),
+                } => {
+                    let clean: String = raw_title
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                        .chars()
+                        .take(128)
+                        .collect();
+                    if !clean.is_empty() {
+                        meta.title = clean.clone();
+                        info_title_update = Some(clean);
+                    }
+                }
+                _ => {}
             }
-            _ => {}
+        } else if let SessionUpdate::AvailableCommandsUpdate { commands } = update {
+            new_commands = Some(commands.clone());
         }
     }
 

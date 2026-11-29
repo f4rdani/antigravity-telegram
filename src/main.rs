@@ -141,6 +141,9 @@ async fn run_daemon(config_path: PathBuf) -> Result<(), AppError> {
     acp.connect_and_initialize().await?;
 
     let engine = BotEngine::new(cfg, tg, acp, storage, guard, redactor);
+    if let Some(cfg_dir) = config_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        engine.state.set_config_dir(cfg_dir.to_path_buf()).await;
+    }
     engine.state.set_bot_username(me.username.clone()).await;
     let _ipc_handle = agy_tg::ipc::start_ipc_server(
         Arc::clone(&engine.state),
@@ -272,6 +275,22 @@ async fn run_check(config_path: PathBuf) -> Result<(), AppError> {
         "[OK] allowlist configured ({} user ids)",
         cfg.telegram.allowed_user_ids.len()
     );
+
+    if !cfg.agy.default_cwd.is_dir() {
+        return Err(AppError::Config(format!(
+            "agy.default_cwd does not exist or is not a directory: {}",
+            cfg.agy.default_cwd.display()
+        )));
+    }
+    println!(
+        "[OK] default_cwd verified: {}",
+        cfg.agy.default_cwd.display()
+    );
+
+    cfg.validate_webhook()?;
+    if cfg.telegram.ingress == agy_tg::config::IngressMode::Webhook {
+        println!("[OK] webhook config validated");
+    }
 
     let storage = Storage::open(&cfg.storage.db_path)?;
     let _ = storage.get_last_update_id()?;

@@ -579,6 +579,9 @@ impl TurnStreamer {
                 })
                 .await?;
             if idx == 0 {
+                if let Some(old_pid) = self.placeholder_msg_id {
+                    let _ = tg.delete_message(chat_id, old_pid).await;
+                }
                 primary_message_id = Some(sent.message_id);
             }
             sent_message_ids.push(sent.message_id);

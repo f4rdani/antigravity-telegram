@@ -172,6 +172,8 @@ impl ReqwestTelegramApi {
         let http = Client::builder()
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(60))
+            .pool_idle_timeout(Duration::from_secs(30))
+            .tcp_keepalive(Duration::from_secs(20))
             .build()
             .map_err(|e| AppError::TelegramApi {
                 status: 0,
@@ -267,16 +269,25 @@ impl ReqwestTelegramApi {
         max_429_retries: u8,
     ) -> Result<R, AppError> {
         let url = self.endpoint(method);
-        let mut attempts = 0u8;
+        let mut rate_limit_retries = 0u8;
+        let mut transport_retried = false;
         loop {
-            attempts += 1;
-            let resp = self.http.post(&url).json(body).send().await.map_err(|e| {
-                AppError::TelegramApi {
-                    status: 0,
-                    description: self.redactor.redact(&e.to_string()),
-                    retry_after: None,
+            let resp = match self.http.post(&url).json(body).send().await {
+                Ok(r) => r,
+                Err(e) => {
+                    if !transport_retried && is_idempotent_telegram_method(method) {
+                        transport_retried = true;
+                        warn!(%method, "telegram transport error; retrying once");
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                        continue;
+                    }
+                    return Err(AppError::TelegramApi {
+                        status: 0,
+                        description: self.redactor.redact(&e.to_string()),
+                        retry_after: None,
+                    });
                 }
-            })?;
+            };
             let status = resp.status().as_u16();
             let text = resp.text().await.map_err(|e| AppError::TelegramApi {
                 status,
@@ -311,7 +322,8 @@ impl ReqwestTelegramApi {
                     self.record_chat_backoff(cid, retry_after.unwrap_or(2))
                         .await;
                 }
-                if attempts <= max_429_retries {
+                rate_limit_retries += 1;
+                if rate_limit_retries <= max_429_retries {
                     let wait_secs = retry_after.unwrap_or(2).min(30) + 1;
                     warn!(%method, wait_secs, "telegram rate limited; sleeping");
                     tokio::time::sleep(Duration::from_secs(wait_secs)).await;
@@ -975,7 +987,7 @@ impl TelegramApi for ReqwestTelegramApi {
 
     async fn download_file(&self, file_path: &str, max_bytes: usize) -> Result<Vec<u8>, AppError> {
         let url = self.file_endpoint(file_path);
-        let resp = self
+        let mut resp = self
             .http
             .get(&url)
             .send()
@@ -993,18 +1005,29 @@ impl TelegramApi for ReqwestTelegramApi {
                 retry_after: None,
             });
         }
-        let bytes = resp.bytes().await.map_err(|e| AppError::TelegramApi {
-            status,
-            description: self.redactor.redact(&e.to_string()),
-            retry_after: None,
-        })?;
-        if bytes.len() > max_bytes {
+        if let Some(cl) = resp.content_length()
+            && cl > max_bytes as u64
+        {
             return Err(AppError::Security(format!(
-                "downloaded file exceeds {} byte limit",
+                "file size ({cl} bytes) exceeds {} byte limit",
                 max_bytes
             )));
         }
-        Ok(bytes.to_vec())
+        let mut buf = Vec::new();
+        while let Some(chunk) = resp.chunk().await.map_err(|e| AppError::TelegramApi {
+            status,
+            description: self.redactor.redact(&e.to_string()),
+            retry_after: None,
+        })? {
+            if buf.len().saturating_add(chunk.len()) > max_bytes {
+                return Err(AppError::Security(format!(
+                    "downloaded file exceeds {} byte limit",
+                    max_bytes
+                )));
+            }
+            buf.extend_from_slice(&chunk);
+        }
+        Ok(buf)
     }
 
     async fn set_message_reaction(
@@ -1021,6 +1044,28 @@ impl TelegramApi for ReqwestTelegramApi {
         let _: bool = self.post_json("setMessageReaction", &body).await?;
         Ok(())
     }
+}
+
+fn is_idempotent_telegram_method(method: &str) -> bool {
+    matches!(
+        method,
+        "getMe"
+            | "getWebhookInfo"
+            | "getUpdates"
+            | "getFile"
+            | "setMyCommands"
+            | "setMySettings"
+            | "deleteWebhook"
+            | "setWebhook"
+            | "answerCallbackQuery"
+            | "sendChatAction"
+            | "editMessageText"
+            | "editMessageReplyMarkup"
+            | "editRichMessage"
+            | "sendMessageDraft"
+            | "deleteMessage"
+            | "setMessageReaction"
+    )
 }
 
 fn is_rich_parse_error(desc: &str) -> bool {

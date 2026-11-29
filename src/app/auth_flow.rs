@@ -137,29 +137,50 @@ pub async fn ensure_session_for_binding<T: TelegramApi>(
     state: &EngineState<T>,
     binding: &mut BindingRecord,
 ) -> Result<String, AppError> {
+    let topic_lock = state
+        .topic_session_lock(binding.chat_id, binding.thread_id)
+        .await;
+    let _topic_guard = topic_lock.lock().await;
     let mcp_servers = build_session_mcp_servers(state, binding).await;
-    if let Some(sid) = &binding.session_id {
-        let has_meta = state.sessions.lock().await.contains_key(sid);
-        if has_meta && state.acp.is_alive().await {
+    state.acp.ensure_connected().await?;
+    let cur_gen = state.acp.generation();
+
+    if let Some(sid) = binding.session_id.clone() {
+        let valid_for_gen = state
+            .sessions
+            .lock()
+            .await
+            .get(&sid)
+            .is_some_and(|m| m.acp_gen == cur_gen);
+        if valid_for_gen && state.acp.is_alive().await {
             state
                 .binding_sessions
                 .lock()
                 .await
                 .insert((binding.chat_id, binding.thread_id), sid.clone());
-            return Ok(sid.clone());
+            return Ok(sid);
         }
         match state
             .acp
-            .resume_session(sid, Path::new(&binding.cwd), mcp_servers.clone())
+            .resume_session_with_gen(&sid, Path::new(&binding.cwd), mcp_servers.clone())
             .await
         {
-            Ok(res) => {
-                register_new_session_meta(state, binding, res).await?;
-                return Ok(binding.session_id.clone().unwrap_or_default());
+            Ok((res, res_gen)) => {
+                return register_new_session_meta(state, binding, res, res_gen).await;
             }
             Err(AppError::AuthRequired) => return Err(AppError::AuthRequired),
-            Err(_) => {
+            Err(e) if e.is_session_missing() => {
+                tracing::warn!(
+                    session_id = %sid,
+                    error = %e,
+                    "persisted session missing on resume; starting fresh session"
+                );
+                state.evict_session(&sid).await;
                 binding.session_id = None;
+            }
+            Err(e) => {
+                state.evict_session(&sid).await;
+                return Err(e);
             }
         }
     }
@@ -169,25 +190,57 @@ pub async fn ensure_session_for_binding<T: TelegramApi>(
         .iter()
         .map(std::path::PathBuf::from)
         .collect();
-    let res = state
+    let (res, res_gen) = state
         .acp
-        .new_session(
+        .new_session_with_gen(
             Path::new(&binding.cwd),
             &extra,
             &state.config.agy.system_prompt_append,
             mcp_servers,
         )
         .await?;
-    register_new_session_meta(state, binding, res).await
+    register_new_session_meta(state, binding, res, res_gen).await
+}
+
+pub async fn set_session_config_with_recovery<T: TelegramApi>(
+    state: &EngineState<T>,
+    binding: &mut BindingRecord,
+    config_id: &str,
+    value: &str,
+) -> Result<String, AppError> {
+    let sid = ensure_session_for_binding(state, binding).await?;
+    match state.acp.set_config_option(&sid, config_id, value).await {
+        Ok(res) => {
+            if let Some(meta) = state.sessions.lock().await.get_mut(&sid) {
+                meta.apply_config_options(res.config_options);
+            }
+            Ok(sid)
+        }
+        Err(e) if e.is_retryable_session_error() => {
+            state.evict_session(&sid).await;
+            let sid2 = ensure_session_for_binding(state, binding).await?;
+            let res = state.acp.set_config_option(&sid2, config_id, value).await?;
+            if let Some(meta) = state.sessions.lock().await.get_mut(&sid2) {
+                meta.apply_config_options(res.config_options);
+            }
+            Ok(sid2)
+        }
+        Err(e) => Err(e),
+    }
 }
 
 pub async fn register_new_session_meta<T: TelegramApi>(
     state: &EngineState<T>,
     binding: &mut BindingRecord,
     res: NewSessionResult,
+    acp_gen: u64,
 ) -> Result<String, AppError> {
     let sid = res.session_id.clone();
-    let mut meta = SessionMeta::default();
+    let mut meta = SessionMeta {
+        acp_gen,
+        ..Default::default()
+    };
+    meta.available_commands = state.known_agy_commands.lock().await.clone();
     if let Some(models) = &res.models {
         meta.model_id = models.current_model_id.clone();
         meta.model_label = models
@@ -389,12 +442,17 @@ pub async fn handle_auth_code_input<T: TelegramApi + 'static>(
     let _ = state.tg.delete_message(chat_id, msg.message_id).await;
     match pending.login_session.submit_code(code_input).await {
         Ok(output) => {
+            let old_gen = state.acp.generation();
             state.storage.clear_all_session_ids()?;
             state.sessions.lock().await.clear();
             state.binding_sessions.lock().await.clear();
             let _ = state
                 .acp
                 .restart_with_policy(state.config.agy.permission_policy)
+                .await;
+            state
+                .permissions
+                .cancel_for_generation(state.tg.as_ref(), old_gen)
                 .await;
             let user_id = msg.from.as_ref().map(|u| u.id).unwrap_or(0);
             let _ =

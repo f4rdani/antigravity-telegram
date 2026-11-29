@@ -11,13 +11,15 @@ use crate::telegram::types::Message;
 use lru::LruCache;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::num::NonZeroUsize;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, Notify, mpsc};
 use tokio::time::Instant;
 
 #[derive(Debug, Clone, Default)]
 pub struct SessionMeta {
+    pub acp_gen: u64,
     pub model_id: String,
     pub model_label: String,
     pub effort: String,
@@ -253,6 +255,7 @@ impl Drop for BridgeJobGuard {
 
 pub type QueuedPromptMap = Arc<Mutex<HashMap<(i64, i64), VecDeque<QueuedPrompt>>>>;
 pub type IngressBatchMap = Arc<Mutex<HashMap<(i64, i64, i64), PendingIngressBatch>>>;
+pub type SessionInitLockMap = Arc<Mutex<HashMap<(i64, i64), Arc<Mutex<()>>>>>;
 
 pub struct EngineState<T> {
     pub config: AppConfig,
@@ -282,6 +285,9 @@ pub struct EngineState<T> {
     pub active_bridge_jobs: Arc<AtomicUsize>,
     pub webhook_status: Mutex<WebhookRuntimeStatus>,
     pub lease_status: Mutex<LeaseStatusSnapshot>,
+    pub config_dir: Mutex<Option<PathBuf>>,
+    pub turn_done_notify: Arc<Notify>,
+    pub session_init_locks: SessionInitLockMap,
 }
 
 impl<T> EngineState<T> {
@@ -321,7 +327,14 @@ impl<T> EngineState<T> {
             active_bridge_jobs: Arc::new(AtomicUsize::new(0)),
             webhook_status: Mutex::new(WebhookRuntimeStatus::default()),
             lease_status: Mutex::new(LeaseStatusSnapshot::default()),
+            config_dir: Mutex::new(None),
+            turn_done_notify: Arc::new(Notify::new()),
+            session_init_locks: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    pub async fn set_config_dir(&self, dir: PathBuf) {
+        *self.config_dir.lock().await = Some(dir);
     }
 
     pub async fn mark_media_sent(&self, chat_id: i64, thread_key: i64) {
@@ -331,11 +344,54 @@ impl<T> EngineState<T> {
             .insert((chat_id, thread_key));
     }
 
+    pub async fn has_media_sent(&self, chat_id: i64, thread_key: i64) -> bool {
+        self.media_sent_turns
+            .lock()
+            .await
+            .contains(&(chat_id, thread_key))
+    }
+
     pub async fn take_media_sent(&self, chat_id: i64, thread_key: i64) -> bool {
         self.media_sent_turns
             .lock()
             .await
             .remove(&(chat_id, thread_key))
+    }
+
+    pub async fn topic_session_lock(&self, chat_id: i64, thread_key: i64) -> Arc<Mutex<()>> {
+        let mut guard = self.session_init_locks.lock().await;
+        Arc::clone(
+            guard
+                .entry((chat_id, thread_key))
+                .or_insert_with(|| Arc::new(Mutex::new(()))),
+        )
+    }
+
+    pub async fn invalidate_sessions_for_gen(&self, max_gen: u64) {
+        let stale_ids: HashSet<String> = {
+            let mut guard = self.sessions.lock().await;
+            let to_remove: HashSet<String> = guard
+                .iter()
+                .filter(|(_, m)| m.acp_gen <= max_gen)
+                .map(|(k, _)| k.clone())
+                .collect();
+            for sid in &to_remove {
+                guard.remove(sid);
+            }
+            to_remove
+        };
+        if !stale_ids.is_empty() {
+            let mut bmap = self.binding_sessions.lock().await;
+            bmap.retain(|_, sid| !stale_ids.contains(sid));
+        }
+    }
+
+    pub async fn evict_session(&self, sid: &str) {
+        self.sessions.lock().await.remove(sid);
+        self.binding_sessions
+            .lock()
+            .await
+            .retain(|_, v| v.as_str() != sid);
     }
 
     pub async fn set_bot_username(&self, username: Option<String>) {

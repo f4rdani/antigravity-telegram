@@ -438,12 +438,32 @@ pub async fn process_ipc_request<T: TelegramApi + 'static>(
     }
 
     let db_path = &state.config.storage.db_path;
-    let blocked_paths = vec![
+    let acp_log_file = &state.config.agy.acp_log_file;
+    let mut blocked_paths = vec![
         PathBuf::from("/data/config/agy-tg"),
         db_path.clone(),
         PathBuf::from(format!("{}-wal", db_path.display())),
         PathBuf::from(format!("{}-shm", db_path.display())),
+        acp_log_file.clone(),
+        PathBuf::from(format!("{}.1", acp_log_file.display())),
     ];
+    if let Some(cfg_dir) = state.config_dir.lock().await.clone() {
+        blocked_paths.push(cfg_dir.join("env"));
+        blocked_paths.push(cfg_dir.join(".env"));
+        blocked_paths.push(cfg_dir.join("config.toml"));
+        let home_dir = std::env::var_os("HOME").map(PathBuf::from);
+        let is_shared_root = cfg_dir == Path::new("/")
+            || cfg_dir == Path::new("/tmp")
+            || cfg_dir == Path::new("/data")
+            || cfg_dir == Path::new("/home")
+            || home_dir.as_deref() == Some(cfg_dir.as_path());
+        if !is_shared_root {
+            blocked_paths.push(cfg_dir);
+        }
+    }
+    if let Some(ipc_cfg) = state.ipc_bridge.lock().await.as_ref() {
+        blocked_paths.push(ipc_cfg.socket_path.clone());
+    }
     let cwd = if req.cwd.trim().is_empty() {
         state.config.agy.default_cwd.as_path()
     } else {

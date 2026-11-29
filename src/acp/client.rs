@@ -7,6 +7,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
+use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -20,14 +21,17 @@ use tracing::{debug, info, warn};
 #[derive(Debug, Clone)]
 pub enum AcpEvent {
     SessionUpdate {
+        acp_gen: u64,
         session_id: String,
         update: SessionUpdate,
     },
     PermissionRequest {
+        acp_gen: u64,
         rpc_id: Value,
         params: RequestPermissionParams,
     },
     ProcessExited {
+        acp_gen: u64,
         reason: String,
     },
 }
@@ -35,6 +39,7 @@ pub enum AcpEvent {
 type PendingRpcMap = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, RpcError>>>>>;
 
 struct ActiveConnection {
+    conn_gen: u64,
     child: Child,
     stdin: Arc<Mutex<ChildStdin>>,
     pending: PendingRpcMap,
@@ -46,6 +51,8 @@ pub struct AcpClient {
     redactor: Arc<SecretRedactor>,
     event_tx: mpsc::UnboundedSender<AcpEvent>,
     next_id: AtomicU64,
+    conn_gen: AtomicU64,
+    lifecycle_lock: Mutex<()>,
     conn: Mutex<Option<ActiveConnection>>,
     stderr_tail: Arc<Mutex<VecDeque<String>>>,
     init_info: RwLock<Option<InitializeResult>>,
@@ -64,6 +71,8 @@ impl AcpClient {
             redactor,
             event_tx,
             next_id: AtomicU64::new(1),
+            conn_gen: AtomicU64::new(0),
+            lifecycle_lock: Mutex::new(()),
             conn: Mutex::new(None),
             stderr_tail: Arc::new(Mutex::new(VecDeque::with_capacity(64))),
             init_info: RwLock::new(None),
@@ -72,8 +81,21 @@ impl AcpClient {
         }
     }
 
+    pub fn generation(&self) -> u64 {
+        self.conn_gen.load(Ordering::SeqCst)
+    }
+
+    pub async fn current_policy(&self) -> PermissionPolicy {
+        self.config.read().await.permission_policy
+    }
+
     pub async fn connect_and_initialize(&self) -> Result<InitializeResult, AppError> {
-        self.spawn_process().await?;
+        let _lifecycle = self.lifecycle_lock.lock().await;
+        self.connect_and_initialize_locked().await
+    }
+
+    async fn connect_and_initialize_locked(&self) -> Result<InitializeResult, AppError> {
+        self.spawn_process_locked().await?;
         let params = InitializeParams {
             protocol_version: 1,
             client_capabilities: json!({
@@ -84,9 +106,16 @@ impl AcpClient {
                 version: env!("CARGO_PKG_VERSION").to_owned(),
             },
         };
-        let init: InitializeResult = self
+        let init: InitializeResult = match self
             .call("initialize", params, Duration::from_secs(20))
-            .await?;
+            .await
+        {
+            Ok(i) => i,
+            Err(e) => {
+                self.shutdown_locked().await;
+                return Err(e);
+            }
+        };
         *self.init_info.write().await = Some(init.clone());
         info!(
             agent = %init.agent_info.name,
@@ -100,10 +129,14 @@ impl AcpClient {
         if self.is_alive().await {
             return Ok(());
         }
+        let _lifecycle = self.lifecycle_lock.lock().await;
+        if self.is_alive().await {
+            return Ok(());
+        }
         let mut backoff_ms = 250u64;
         let mut last_err = None;
         for _ in 0..3 {
-            match self.connect_and_initialize().await {
+            match self.connect_and_initialize_locked().await {
                 Ok(_) => return Ok(()),
                 Err(e) => {
                     last_err = Some(e);
@@ -128,12 +161,13 @@ impl AcpClient {
         &self,
         policy: PermissionPolicy,
     ) -> Result<InitializeResult, AppError> {
+        let _lifecycle = self.lifecycle_lock.lock().await;
         {
             let mut cfg = self.config.write().await;
             cfg.permission_policy = policy;
         }
-        self.shutdown().await;
-        self.connect_and_initialize().await
+        self.shutdown_locked().await;
+        self.connect_and_initialize_locked().await
     }
 
     pub fn child_pid(&self) -> Option<u32> {
@@ -142,6 +176,11 @@ impl AcpClient {
     }
 
     pub async fn shutdown(&self) {
+        let _lifecycle = self.lifecycle_lock.lock().await;
+        self.shutdown_locked().await;
+    }
+
+    async fn shutdown_locked(&self) {
         self.child_pid.store(0, Ordering::SeqCst);
         let existing = self.conn.lock().await.take();
         if let Some(mut c) = existing {
@@ -150,13 +189,13 @@ impl AcpClient {
         }
     }
 
-    pub async fn new_session(
+    pub async fn new_session_with_gen(
         &self,
         cwd: &Path,
         extra_dirs: &[PathBuf],
         system_prompt_append: &str,
         mcp_servers: Vec<Value>,
-    ) -> Result<NewSessionResult, AppError> {
+    ) -> Result<(NewSessionResult, u64), AppError> {
         self.ensure_connected().await?;
         let meta = if system_prompt_append.trim().is_empty() {
             None
@@ -178,8 +217,21 @@ impl AcpClient {
                 .collect(),
             meta,
         };
-        self.call("session/new", params, Duration::from_secs(30))
+        self.call_with_gen("session/new", params, Duration::from_secs(30))
             .await
+    }
+
+    pub async fn new_session(
+        &self,
+        cwd: &Path,
+        extra_dirs: &[PathBuf],
+        system_prompt_append: &str,
+        mcp_servers: Vec<Value>,
+    ) -> Result<NewSessionResult, AppError> {
+        let (res, _) = self
+            .new_session_with_gen(cwd, extra_dirs, system_prompt_append, mcp_servers)
+            .await?;
+        Ok(res)
     }
 
     pub async fn list_sessions(&self) -> Result<ListSessionsResult, AppError> {
@@ -188,12 +240,12 @@ impl AcpClient {
             .await
     }
 
-    pub async fn resume_session(
+    pub async fn resume_session_with_gen(
         &self,
         session_id: &str,
         cwd: &Path,
         mcp_servers: Vec<Value>,
-    ) -> Result<NewSessionResult, AppError> {
+    ) -> Result<(NewSessionResult, u64), AppError> {
         self.ensure_connected().await?;
         let params = ResumeSessionParams {
             session_id: session_id.to_owned(),
@@ -201,16 +253,28 @@ impl AcpClient {
             mcp_servers,
         };
         match self
-            .call("session/resume", params.clone(), Duration::from_secs(20))
+            .call_with_gen("session/resume", params.clone(), Duration::from_secs(45))
             .await
         {
             Ok(res) => Ok(res),
             Err(AppError::AcpRpc { code: -32601, .. }) => {
-                self.call("session/load", params, Duration::from_secs(20))
+                self.call_with_gen("session/load", params, Duration::from_secs(45))
                     .await
             }
             Err(e) => Err(e),
         }
+    }
+
+    pub async fn resume_session(
+        &self,
+        session_id: &str,
+        cwd: &Path,
+        mcp_servers: Vec<Value>,
+    ) -> Result<NewSessionResult, AppError> {
+        let (res, _) = self
+            .resume_session_with_gen(session_id, cwd, mcp_servers)
+            .await?;
+        Ok(res)
     }
 
     pub async fn close_session(&self, session_id: &str) -> Result<(), AppError> {
@@ -304,6 +368,39 @@ impl AcpClient {
         self.write_raw_line(&line).await
     }
 
+    pub async fn respond_permission_for_gen(
+        &self,
+        expected_gen: u64,
+        rpc_id: Value,
+        outcome: PermissionOutcome,
+    ) -> Result<(), AppError> {
+        let resp = RpcResponse {
+            jsonrpc: "2.0",
+            id: rpc_id,
+            result: RequestPermissionResponse { outcome },
+        };
+        let line = serde_json::to_string(&resp)?;
+        let stdin = {
+            let guard = self.conn.lock().await;
+            let active = guard
+                .as_ref()
+                .ok_or_else(|| AppError::AcpDisconnected("not connected".to_owned()))?;
+            if active.conn_gen != expected_gen || !active.alive.load(Ordering::SeqCst) {
+                return Err(AppError::AcpDisconnected("stale acp generation".to_owned()));
+            }
+            Arc::clone(&active.stdin)
+        };
+        let mut w = stdin.lock().await;
+        w.write_all(line.as_bytes()).await?;
+        w.write_all(
+            b"
+",
+        )
+        .await?;
+        w.flush().await?;
+        Ok(())
+    }
+
     pub async fn logout(&self) -> Result<(), AppError> {
         self.ensure_connected().await?;
         let res: Result<Value, AppError> = self
@@ -355,16 +452,25 @@ impl AcpClient {
         self.stderr_tail.lock().await.iter().cloned().collect()
     }
 
-    async fn spawn_process(&self) -> Result<(), AppError> {
-        self.shutdown().await;
+    async fn spawn_process_locked(&self) -> Result<(), AppError> {
+        self.shutdown_locked().await;
         let cfg = self.config.read().await.clone();
         if let Some(parent) = cfg.acp_log_file.parent()
             && !parent.as_os_str().is_empty()
         {
             std::fs::create_dir_all(parent)?;
         }
-        let _ = std::fs::File::create(&cfg.acp_log_file);
-        self.log_start_offset.store(0, Ordering::Relaxed);
+        if file_len_or_zero(&cfg.acp_log_file) > 10 * 1024 * 1024 {
+            let rotated = PathBuf::from(format!("{}.1", cfg.acp_log_file.display()));
+            let _ = std::fs::rename(&cfg.acp_log_file, rotated);
+        }
+        let _ = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&cfg.acp_log_file);
+        self.log_start_offset
+            .store(file_len_or_zero(&cfg.acp_log_file), Ordering::Relaxed);
+        let conn_gen = self.conn_gen.fetch_add(1, Ordering::SeqCst) + 1;
 
         let mut cmd = Command::new(&cfg.binary);
         crate::security::strip_child_env(&mut cmd);
@@ -392,8 +498,8 @@ impl AcpClient {
             .map_err(|e| {
                 AppError::AcpDisconnected(format!("failed to spawn {}: {e}", cfg.binary.display()))
             })?;
-        self.child_pid
-            .store(child.id().unwrap_or(0), Ordering::SeqCst);
+        let spawned_pid = child.id().unwrap_or(0);
+        self.child_pid.store(spawned_pid, Ordering::SeqCst);
 
         let stdin = child
             .stdin
@@ -434,8 +540,11 @@ impl AcpClient {
                                                 .ok()
                                         })
                                         .unwrap_or_default();
-                                    let _ = reader_tx
-                                        .send(AcpEvent::PermissionRequest { rpc_id, params });
+                                    let _ = reader_tx.send(AcpEvent::PermissionRequest {
+                                        acp_gen: conn_gen,
+                                        rpc_id,
+                                        params,
+                                    });
                                 } else {
                                     debug!(%method, "unhandled server-to-client rpc request");
                                 }
@@ -446,6 +555,7 @@ impl AcpClient {
                                 && let Some(update) = notif.update
                             {
                                 let _ = reader_tx.send(AcpEvent::SessionUpdate {
+                                    acp_gen: conn_gen,
                                     session_id: notif.session_id,
                                     update,
                                 });
@@ -468,7 +578,10 @@ impl AcpClient {
                     }
                 }
             }
-            reader_pid.store(0, Ordering::SeqCst);
+            if spawned_pid != 0 {
+                let _ =
+                    reader_pid.compare_exchange(spawned_pid, 0, Ordering::SeqCst, Ordering::SeqCst);
+            }
             reader_alive.store(false, Ordering::SeqCst);
             let mut map = reader_pending.lock().await;
             for (_, sender) in map.drain() {
@@ -479,6 +592,7 @@ impl AcpClient {
                 }));
             }
             let _ = reader_tx.send(AcpEvent::ProcessExited {
+                acp_gen: conn_gen,
                 reason: "agy acp stdout closed".to_owned(),
             });
         });
@@ -501,6 +615,7 @@ impl AcpClient {
         });
 
         let active = ActiveConnection {
+            conn_gen,
             child,
             stdin: Arc::new(Mutex::new(stdin)),
             pending,
@@ -516,6 +631,16 @@ impl AcpClient {
         params: P,
         wait: Duration,
     ) -> Result<R, AppError> {
+        let (res, _) = self.call_with_gen(method, params, wait).await?;
+        Ok(res)
+    }
+
+    async fn call_with_gen<P: Serialize, R: DeserializeOwned>(
+        &self,
+        method: &'static str,
+        params: P,
+        wait: Duration,
+    ) -> Result<(R, u64), AppError> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let req = RpcRequest {
             jsonrpc: "2.0",
@@ -526,7 +651,7 @@ impl AcpClient {
         let line = serde_json::to_string(&req)?;
         let (tx, rx) = oneshot::channel();
 
-        let (stdin, pending) = {
+        let (stdin, pending, conn_gen) = {
             let guard = self.conn.lock().await;
             let active = guard
                 .as_ref()
@@ -534,7 +659,11 @@ impl AcpClient {
             if !active.alive.load(Ordering::SeqCst) {
                 return Err(AppError::AcpDisconnected("process exited".to_owned()));
             }
-            (Arc::clone(&active.stdin), Arc::clone(&active.pending))
+            (
+                Arc::clone(&active.stdin),
+                Arc::clone(&active.pending),
+                active.conn_gen,
+            )
         };
 
         pending.lock().await.insert(id, tx);
@@ -571,8 +700,13 @@ impl AcpClient {
         };
 
         match outcome {
-            Ok(val) => serde_json::from_value::<R>(val).map_err(AppError::Json),
+            Ok(val) => serde_json::from_value::<R>(val)
+                .map(|r| (r, conn_gen))
+                .map_err(AppError::Json),
             Err(err) => {
+                if err.code == -32099 {
+                    return Err(AppError::AcpDisconnected(err.message));
+                }
                 if err.code == -32000 && err.message.to_ascii_lowercase().contains("authentication")
                 {
                     return Err(AppError::AuthRequired);

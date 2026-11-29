@@ -17,6 +17,7 @@ use tokio::time::Duration;
 
 #[derive(Debug, Clone)]
 struct PendingPermission {
+    acp_gen: u64,
     rpc_id: Value,
     session_id: String,
     chat_id: i64,
@@ -47,6 +48,10 @@ impl PermissionBroker {
             .any(|p| p.session_id == session_id)
     }
 
+    pub async fn has_had_prompt(&self, session_id: &str) -> bool {
+        self.prompted_sessions.lock().await.contains(session_id)
+    }
+
     pub async fn take_had_prompt(&self, session_id: &str) -> bool {
         self.prompted_sessions.lock().await.remove(session_id)
     }
@@ -60,6 +65,7 @@ impl PermissionBroker {
         self: &Arc<Self>,
         tg: Arc<dyn TelegramApi>,
         acp: Arc<AcpClient>,
+        acp_gen: u64,
         rpc_id: Value,
         params: RequestPermissionParams,
         chat_id: i64,
@@ -134,7 +140,7 @@ impl PermissionBroker {
 
         let Ok(msg) = sent else {
             let _ = acp
-                .respond_permission(rpc_id, PermissionOutcome::Cancelled)
+                .respond_permission_for_gen(acp_gen, rpc_id, PermissionOutcome::Cancelled)
                 .await;
             return;
         };
@@ -146,6 +152,7 @@ impl PermissionBroker {
         self.pending.lock().await.insert(
             token.clone(),
             PendingPermission {
+                acp_gen,
                 rpc_id,
                 session_id: params.session_id,
                 chat_id,
@@ -160,7 +167,11 @@ impl PermissionBroker {
             let expired = broker.pending.lock().await.remove(&token);
             if let Some(item) = expired {
                 let _ = acp
-                    .respond_permission(item.rpc_id, PermissionOutcome::Cancelled)
+                    .respond_permission_for_gen(
+                        item.acp_gen,
+                        item.rpc_id,
+                        PermissionOutcome::Cancelled,
+                    )
                     .await;
                 cleanup_permission_message(
                     tg.as_ref(),
@@ -188,6 +199,17 @@ impl PermissionBroker {
             return Ok("Permission request expired or already handled.");
         };
 
+        if item.acp_gen != acp.generation() {
+            cleanup_permission_message(
+                tg,
+                item.chat_id,
+                item.message_id,
+                "⏹ <b>Permission expired (ACP restarted).</b>".to_owned(),
+            )
+            .await;
+            return Ok("Permission expired (ACP restarted).");
+        }
+
         let chosen_label = item
             .options
             .iter()
@@ -202,7 +224,8 @@ impl PermissionBroker {
                 option_id: option_id.to_owned(),
             }
         };
-        acp.respond_permission(item.rpc_id, outcome).await?;
+        acp.respond_permission_for_gen(item.acp_gen, item.rpc_id, outcome)
+            .await?;
         let _ = storage.record_audit(
             user_id,
             item.chat_id,
@@ -244,7 +267,11 @@ impl PermissionBroker {
         for key in keys {
             if let Some(item) = self.pending.lock().await.remove(&key) {
                 let _ = acp
-                    .respond_permission(item.rpc_id, PermissionOutcome::Cancelled)
+                    .respond_permission_for_gen(
+                        item.acp_gen,
+                        item.rpc_id,
+                        PermissionOutcome::Cancelled,
+                    )
                     .await;
                 cleanup_permission_message(
                     tg,
@@ -253,6 +280,85 @@ impl PermissionBroker {
                     "⏹ <b>Permission cancelled (turn stopped).</b>".to_owned(),
                 )
                 .await;
+            }
+        }
+    }
+
+    pub async fn cancel_for_generation(&self, tg: &dyn TelegramApi, max_gen: u64) {
+        let keys: Vec<String> = {
+            let guard = self.pending.lock().await;
+            guard
+                .iter()
+                .filter(|(_, v)| v.acp_gen <= max_gen)
+                .map(|(k, _)| k.clone())
+                .collect()
+        };
+        for key in keys {
+            if let Some(item) = self.pending.lock().await.remove(&key) {
+                cleanup_permission_message(
+                    tg,
+                    item.chat_id,
+                    item.message_id,
+                    "⏹ <b>Permission cancelled (ACP restarted).</b>".to_owned(),
+                )
+                .await;
+            }
+        }
+    }
+
+    pub async fn approve_for_session(
+        &self,
+        tg: &dyn TelegramApi,
+        acp: &AcpClient,
+        storage: &Storage,
+        session_id: &str,
+        user_id: i64,
+    ) {
+        let cur_gen = acp.generation();
+        let keys: Vec<String> = {
+            let guard = self.pending.lock().await;
+            guard
+                .iter()
+                .filter(|(_, v)| v.session_id == session_id && v.acp_gen == cur_gen)
+                .map(|(k, _)| k.clone())
+                .collect()
+        };
+        for key in keys {
+            if let Some(item) = self.pending.lock().await.remove(&key) {
+                let option_id = item
+                    .options
+                    .iter()
+                    .find(|o| {
+                        let k = o.kind.to_ascii_lowercase();
+                        !k.contains("reject") && !k.contains("deny")
+                    })
+                    .map(|o| o.option_id.clone())
+                    .unwrap_or_else(|| "allow".to_owned());
+                if acp
+                    .respond_permission_for_gen(
+                        item.acp_gen,
+                        item.rpc_id,
+                        PermissionOutcome::Selected {
+                            option_id: option_id.clone(),
+                        },
+                    )
+                    .await
+                    .is_ok()
+                {
+                    let _ = storage.record_audit(
+                        user_id,
+                        item.chat_id,
+                        "auto_approved_full_policy",
+                        &format!("session={} option={}", item.session_id, option_id),
+                    );
+                    cleanup_permission_message(
+                        tg,
+                        item.chat_id,
+                        item.message_id,
+                        "⚡ <b>Auto-approved (Full policy enabled).</b>".to_owned(),
+                    )
+                    .await;
+                }
             }
         }
     }

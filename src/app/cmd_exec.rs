@@ -1,6 +1,6 @@
 use crate::app::auth_flow::{
     ensure_session_for_binding, load_binding, send_auth_required_card, send_html,
-    start_google_login,
+    set_session_config_with_recovery, start_google_login,
 };
 use crate::app::callbacks::apply_permission_policy;
 use crate::app::commands::{
@@ -27,6 +27,27 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use tokio::time::Instant;
+
+async fn cancel_active_turn_for_topic<T: TelegramApi + 'static>(
+    state: &Arc<EngineState<T>>,
+    chat_id: i64,
+    thread_key: i64,
+) {
+    let active = state
+        .active_turns
+        .lock()
+        .await
+        .get(&(chat_id, thread_key))
+        .cloned();
+    if let Some(turn) = active {
+        turn.cancel_requested.store(true, Ordering::SeqCst);
+        let _ = state.acp.cancel(&turn.session_id).await;
+        state
+            .permissions
+            .cancel_for_session(state.tg.as_ref(), &state.acp, &turn.session_id)
+            .await;
+    }
+}
 
 pub enum CommandDispatch {
     Handled,
@@ -211,6 +232,7 @@ pub async fn handle_bridge_command<T: TelegramApi + 'static>(
                 thread_id,
                 thread_key,
                 Some(msg.message_id),
+                msg.chat.is_group(),
             )
             .await?;
             Ok(CommandDispatch::Handled)
@@ -355,14 +377,20 @@ pub async fn handle_bridge_command<T: TelegramApi + 'static>(
             Ok(CommandDispatch::Handled)
         }
         "new" | "clear" => {
+            cancel_active_turn_for_topic(state, chat_id, thread_key).await;
             if !args.is_empty() {
                 let target = resolve_dir_path(Path::new(&binding.cwd), args)?;
                 binding.cwd = target.to_string_lossy().into_owned();
             }
             if let Some(old_sid) = binding.session_id.take() {
                 let _ = state.acp.close_session(&old_sid).await;
-                state.sessions.lock().await.remove(&old_sid);
+                state.evict_session(&old_sid).await;
             }
+            state
+                .binding_sessions
+                .lock()
+                .await
+                .remove(&(chat_id, thread_key));
             state.storage.save_binding(&binding)?;
             match ensure_session_for_binding(state, &mut binding).await {
                 Ok(new_sid) => {
@@ -429,24 +457,20 @@ pub async fn handle_bridge_command<T: TelegramApi + 'static>(
             Ok(CommandDispatch::Handled)
         }
         "model" | "effort" | "thinking" | "mode" => {
-            let sid = match ensure_session_for_binding(state, &mut binding).await {
-                Ok(s) => s,
-                Err(AppError::AuthRequired) => {
-                    send_auth_required_card(state, chat_id, thread_id, Some(msg.message_id))
-                        .await?;
-                    return Ok(CommandDispatch::Handled);
-                }
-                Err(e) => return Err(e),
-            };
             let config_id = match cmd {
                 "model" => "model",
                 "effort" | "thinking" => "thought_level",
                 _ => "mode",
             };
             if !args.is_empty() {
-                let res = state.acp.set_config_option(&sid, config_id, args).await?;
-                if let Some(meta) = state.sessions.lock().await.get_mut(&sid) {
-                    meta.apply_config_options(res.config_options);
+                match set_session_config_with_recovery(state, &mut binding, config_id, args).await {
+                    Ok(_) => {}
+                    Err(AppError::AuthRequired) => {
+                        send_auth_required_card(state, chat_id, thread_id, Some(msg.message_id))
+                            .await?;
+                        return Ok(CommandDispatch::Handled);
+                    }
+                    Err(e) => return Err(e),
                 }
                 send_ephemeral_html(
                     state,
@@ -464,6 +488,15 @@ pub async fn handle_bridge_command<T: TelegramApi + 'static>(
                 .await?;
                 return Ok(CommandDispatch::Handled);
             }
+            let sid = match ensure_session_for_binding(state, &mut binding).await {
+                Ok(s) => s,
+                Err(AppError::AuthRequired) => {
+                    send_auth_required_card(state, chat_id, thread_id, Some(msg.message_id))
+                        .await?;
+                    return Ok(CommandDispatch::Handled);
+                }
+                Err(e) => return Err(e),
+            };
             let opt = {
                 let guard = state.sessions.lock().await;
                 guard
@@ -551,12 +584,18 @@ pub async fn handle_bridge_command<T: TelegramApi + 'static>(
                 )
                 .await?;
             } else {
+                cancel_active_turn_for_topic(state, chat_id, thread_key).await;
                 let target = resolve_dir_path(Path::new(&binding.cwd), args)?;
                 binding.cwd = target.to_string_lossy().into_owned();
                 if let Some(old_sid) = binding.session_id.take() {
                     let _ = state.acp.close_session(&old_sid).await;
-                    state.sessions.lock().await.remove(&old_sid);
+                    state.evict_session(&old_sid).await;
                 }
+                state
+                    .binding_sessions
+                    .lock()
+                    .await
+                    .remove(&(chat_id, thread_key));
                 state.storage.save_binding(&binding)?;
                 send_ephemeral_html(
                     state,
@@ -594,6 +633,7 @@ pub async fn handle_bridge_command<T: TelegramApi + 'static>(
                 )
                 .await?;
             } else {
+                cancel_active_turn_for_topic(state, chat_id, thread_key).await;
                 let target = resolve_dir_path(Path::new(&binding.cwd), args)?;
                 let target_s = target.to_string_lossy().into_owned();
                 if !binding.extra_dirs.contains(&target_s) {
@@ -601,7 +641,13 @@ pub async fn handle_bridge_command<T: TelegramApi + 'static>(
                 }
                 if let Some(old_sid) = binding.session_id.take() {
                     let _ = state.acp.close_session(&old_sid).await;
+                    state.evict_session(&old_sid).await;
                 }
+                state
+                    .binding_sessions
+                    .lock()
+                    .await
+                    .remove(&(chat_id, thread_key));
                 state.storage.save_binding(&binding)?;
                 send_ephemeral_html(
                     state,

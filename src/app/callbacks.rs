@@ -1,7 +1,7 @@
 use crate::acp::protocol::ContentBlock;
 use crate::app::auth_flow::{
-    build_session_mcp_servers, ensure_session_for_binding, load_binding, register_new_session_meta,
-    start_google_login,
+    build_session_mcp_servers, load_binding, register_new_session_meta,
+    set_session_config_with_recovery, start_google_login,
 };
 use crate::app::commands::render_resume_keyboard;
 use crate::app::ephemeral::{
@@ -51,6 +51,15 @@ pub async fn apply_permission_policy<T: TelegramApi>(
     user_id: i64,
 ) -> Result<(), AppError> {
     let old_policy = binding.permission_policy;
+    let active_any = !state.active_turns.lock().await.is_empty();
+    let acp_is_full = state.acp.current_policy().await == PermissionPolicy::Full;
+    if active_any && policy != PermissionPolicy::Full && acp_is_full {
+        return Err(AppError::Config(
+            "Cannot switch off Full permissions while a turn is active. Wait for the turn to finish or send /stop first."
+                .to_owned(),
+        ));
+    }
+
     binding.permission_policy = policy;
     state.storage.save_binding(binding)?;
     let _ = state.storage.record_audit(
@@ -59,14 +68,46 @@ pub async fn apply_permission_policy<T: TelegramApi>(
         "permission_policy_change",
         &format!("{} -> {}", old_policy.as_str(), policy.as_str()),
     );
-    if (old_policy == PermissionPolicy::Full) != (policy == PermissionPolicy::Full) {
-        let _ = state.acp.restart_with_policy(policy).await;
-    } else if let Some(sid) = &binding.session_id {
+
+    if policy == PermissionPolicy::Full {
+        if !active_any && !acp_is_full {
+            let old_gen = state.acp.generation();
+            state
+                .acp
+                .restart_with_policy(PermissionPolicy::Full)
+                .await?;
+            state.invalidate_sessions_for_gen(old_gen).await;
+            state
+                .permissions
+                .cancel_for_generation(state.tg.as_ref(), old_gen)
+                .await;
+        } else if active_any && let Some(sid) = binding.session_id.clone() {
+            state
+                .permissions
+                .approve_for_session(state.tg.as_ref(), &state.acp, &state.storage, &sid, user_id)
+                .await;
+        }
+    } else if !active_any && acp_is_full {
+        let old_gen = state.acp.generation();
+        state.acp.restart_with_policy(policy).await?;
+        state.invalidate_sessions_for_gen(old_gen).await;
+        state
+            .permissions
+            .cancel_for_generation(state.tg.as_ref(), old_gen)
+            .await;
+    } else if binding.session_id.is_some() {
         let mode = match policy {
             PermissionPolicy::Interactive => "default",
             PermissionPolicy::Auto | PermissionPolicy::Full => "auto",
         };
-        let _ = state.acp.set_config_option(sid, "mode", mode).await;
+        if !active_any {
+            set_session_config_with_recovery(state, binding, "mode", mode).await?;
+        } else if let Some(sid) = binding.session_id.as_deref()
+            && let Ok(res) = state.acp.set_config_option(sid, "mode", mode).await
+            && let Some(meta) = state.sessions.lock().await.get_mut(sid)
+        {
+            meta.apply_config_options(res.config_options);
+        }
     }
     Ok(())
 }
@@ -471,7 +512,16 @@ pub async fn handle_callback_query<T: TelegramApi + 'static>(
             .answer_callback_query(&cb.id, Some("Compacting context…"), false)
             .await;
         let mut binding = load_binding(state, chat_id, thread_key).await?;
-        execute_smart_compact(state, &mut binding, chat_id, thread_id, thread_key, None).await?;
+        execute_smart_compact(
+            state,
+            &mut binding,
+            chat_id,
+            thread_id,
+            thread_key,
+            None,
+            msg.chat.is_group(),
+        )
+        .await?;
         return Ok(CallbackOutcome::Done);
     }
 
@@ -587,11 +637,11 @@ pub async fn handle_callback_query<T: TelegramApi + 'static>(
     if let Some(sid) = data.strip_prefix("cb:resume:") {
         let mut binding = load_binding(state, chat_id, thread_key).await?;
         let mcp_servers = build_session_mcp_servers(state, &binding).await;
-        let res = state
+        let (res, res_gen) = state
             .acp
-            .resume_session(sid, Path::new(&binding.cwd), mcp_servers)
+            .resume_session_with_gen(sid, Path::new(&binding.cwd), mcp_servers)
             .await?;
-        register_new_session_meta(state, &mut binding, res).await?;
+        register_new_session_meta(state, &mut binding, res, res_gen).await?;
         let _ = state
             .tg
             .edit_rich_message(EditRichMessageParams {
@@ -785,16 +835,12 @@ async fn handle_settings_apply<T: TelegramApi + 'static>(
     let mut binding = load_binding(state, chat_id, thread_key).await?;
     match field {
         "m" | "e" | "o" => {
-            let sid = ensure_session_for_binding(state, &mut binding).await?;
             let cfg_id = match field {
                 "m" => "model",
                 "e" => "thought_level",
                 _ => "mode",
             };
-            let res = state.acp.set_config_option(&sid, cfg_id, val).await?;
-            if let Some(meta) = state.sessions.lock().await.get_mut(&sid) {
-                meta.apply_config_options(res.config_options);
-            }
+            set_session_config_with_recovery(state, &mut binding, cfg_id, val).await?;
         }
         "p" => {
             let policy = PermissionPolicy::from_str(val)?;
@@ -862,11 +908,7 @@ async fn handle_config_callback<T: TelegramApi + 'static>(
     let chat_id = msg.chat.id;
     let thread_key = msg.thread_key();
     let mut binding = load_binding(state, chat_id, thread_key).await?;
-    let sid = ensure_session_for_binding(state, &mut binding).await?;
-    let res = state.acp.set_config_option(&sid, config_id, val).await?;
-    if let Some(meta) = state.sessions.lock().await.get_mut(&sid) {
-        meta.apply_config_options(res.config_options);
-    }
+    set_session_config_with_recovery(state, &mut binding, config_id, val).await?;
     let _ = state
         .tg
         .edit_rich_message(EditRichMessageParams {

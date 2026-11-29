@@ -62,6 +62,7 @@ impl Storage {
         let conn = Connection::open(path).map_err(|e| AppError::Storage(e.to_string()))?;
         conn.execute_batch(
             "PRAGMA journal_mode=WAL;
+             PRAGMA busy_timeout=5000;
              PRAGMA synchronous=NORMAL;
              PRAGMA foreign_keys=ON;
              CREATE TABLE IF NOT EXISTS bindings (

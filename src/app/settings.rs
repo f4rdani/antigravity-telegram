@@ -5,6 +5,7 @@ use crate::app::ephemeral::{
     resolve_ephemeral_ttl, send_ephemeral_html, with_ephemeral_controls,
 };
 use crate::app::state::{ActiveTurnEntry, EngineState};
+use crate::app::turn_runner::{TopicWorkerGuard, release_worker_or_drain_queue};
 use crate::config::{PermissionPolicy, TableMode, Verbosity};
 use crate::error::AppError;
 use crate::markdown::{escape_html, format_tokens};
@@ -513,10 +514,34 @@ pub async fn apply_topic_delete<T: TelegramApi + 'static>(
             .cancel_for_session(state.tg.as_ref(), &state.acp, &turn.session_id)
             .await;
     }
+    state
+        .queued_prompts
+        .lock()
+        .await
+        .remove(&(chat_id, target_tid));
+    state
+        .pending_batches
+        .lock()
+        .await
+        .retain(|(cid, tk, _), _| !(*cid == chat_id && *tk == target_tid));
+    if let Some(auth_pending) = state
+        .awaiting_auth
+        .lock()
+        .await
+        .remove(&(chat_id, target_tid))
+    {
+        auth_pending.login_session.cancel().await;
+    }
+    state
+        .awaiting_rename
+        .lock()
+        .await
+        .remove(&(chat_id, target_tid));
+
     let mut binding = load_binding(state, chat_id, target_tid).await?;
     if let Some(sid) = binding.session_id.take() {
         let _ = state.acp.close_session(&sid).await;
-        state.sessions.lock().await.remove(&sid);
+        state.evict_session(&sid).await;
     }
     state
         .binding_sessions
@@ -531,10 +556,39 @@ pub async fn apply_topic_delete<T: TelegramApi + 'static>(
         "project_topic_delete",
         &format!("thread={target_tid}"),
     );
-    state.tg.delete_forum_topic(chat_id, target_tid).await?;
+    match state.tg.delete_forum_topic(chat_id, target_tid).await {
+        Ok(()) => {}
+        Err(AppError::TelegramApi {
+            status: 400,
+            ref description,
+            ..
+        }) => {
+            let lower = description.to_ascii_lowercase();
+            if lower.contains("not found")
+                || lower.contains("message thread")
+                || lower.contains("topic")
+                || lower.contains("deleted")
+            {
+                tracing::debug!(
+                    chat_id,
+                    target_tid,
+                    desc = %description,
+                    "telegram forum topic already removed"
+                );
+            } else {
+                return Err(AppError::TelegramApi {
+                    status: 400,
+                    description: description.clone(),
+                    retry_after: None,
+                });
+            }
+        }
+        Err(e) => return Err(e),
+    }
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn execute_smart_compact<T: TelegramApi + 'static>(
     state: &Arc<EngineState<T>>,
     binding: &mut BindingRecord,
@@ -542,6 +596,7 @@ pub async fn execute_smart_compact<T: TelegramApi + 'static>(
     thread_id: Option<i64>,
     thread_key: i64,
     user_msg_id: Option<i64>,
+    is_group: bool,
 ) -> Result<(), AppError> {
     if state
         .active_turns
@@ -596,6 +651,7 @@ pub async fn execute_smart_compact<T: TelegramApi + 'static>(
         return Ok(());
     }
 
+    let mut worker_guard = TopicWorkerGuard::new(Arc::clone(state), chat_id, thread_key, is_group);
     let res = run_compact_inner(
         state,
         binding,
@@ -606,11 +662,8 @@ pub async fn execute_smart_compact<T: TelegramApi + 'static>(
         user_msg_id,
     )
     .await;
-    state
-        .active_workers
-        .lock()
-        .await
-        .remove(&(chat_id, thread_key));
+    worker_guard.disarm();
+    release_worker_or_drain_queue(state, chat_id, thread_key, is_group).await;
     res
 }
 
@@ -657,19 +710,43 @@ async fn run_compact_inner<T: TelegramApi + 'static>(
             .storage
             .record_topic_message(chat_id, thread_key, status_msg_id, "assistant", true);
 
-    let summary = collect_prompt_text(
-        state,
-        chat_id,
-        thread_key,
-        old_sid,
-        "[COMPACT REQUEST] Summarize this conversation into a concise, structured handoff note (under 1000 words) covering: 1. Goal & requirements, 2. Key decisions & constraints, 3. Completed edits/commands with exact file paths, 4. Open issues & next steps. Output ONLY the handoff summary.",
-    )
-    .await;
+    let compact_prompt = "[COMPACT REQUEST] Summarize this conversation into a concise, structured handoff note (under 1000 words) covering: 1. Goal & requirements, 2. Key decisions & constraints, 3. Completed edits/commands with exact file paths, 4. Open issues & next steps. Output ONLY the handoff summary.";
+    let (active_sid, summary) = match ensure_session_for_binding(state, binding).await {
+        Ok(sid) => {
+            let first = collect_prompt_text(state, chat_id, thread_key, &sid, compact_prompt).await;
+            match first {
+                Err(e) if e.is_retryable_session_error() => {
+                    state.evict_session(&sid).await;
+                    match ensure_session_for_binding(state, binding).await {
+                        Ok(sid2) => {
+                            let second = collect_prompt_text(
+                                state,
+                                chat_id,
+                                thread_key,
+                                &sid2,
+                                compact_prompt,
+                            )
+                            .await;
+                            (sid2, second)
+                        }
+                        Err(e2) => (sid, Err(e2)),
+                    }
+                }
+                other => (sid, other),
+            }
+        }
+        Err(e) => (old_sid.to_owned(), Err(e)),
+    };
 
     let final_html = match summary {
         Ok(text) if !text.trim().is_empty() => {
-            let _ = state.acp.close_session(old_sid).await;
-            state.sessions.lock().await.remove(old_sid);
+            let _ = state.acp.close_session(&active_sid).await;
+            state.evict_session(&active_sid).await;
+            state
+                .binding_sessions
+                .lock()
+                .await
+                .remove(&(chat_id, thread_key));
             binding.session_id = None;
             state.storage.save_binding(binding)?;
 
@@ -810,6 +887,10 @@ async fn collect_prompt_text<T: TelegramApi + 'static>(
         .lock()
         .await
         .remove(&(chat_id, thread_key));
+    state
+        .permissions
+        .cancel_for_session(state.tg.as_ref(), &state.acp, session_id)
+        .await;
     res?;
     Ok(buf)
 }

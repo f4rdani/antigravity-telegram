@@ -7,8 +7,8 @@ use crate::app::commands::{build_bot_commands, parse_slash_command};
 use crate::app::ephemeral::{EphemeralKind, send_ephemeral_html, track_and_prune_message};
 use crate::app::settings::apply_topic_rename;
 use crate::app::state::{EngineState, PendingIngressBatch, WebhookRuntimeStatus};
-use crate::app::turn_runner::{apply_meta_update, run_turn_worker};
-use crate::config::{AppConfig, IngressMode};
+use crate::app::turn_runner::{apply_meta_update, spawn_turn_worker};
+use crate::config::{AppConfig, IngressMode, PermissionPolicy};
 use crate::error::AppError;
 use crate::instabox::port::ensure_published_port;
 use crate::security::{AccessGuard, SecretRedactor};
@@ -28,14 +28,13 @@ use std::future::Future;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use tokio::sync::{Notify, mpsc, watch};
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{Duration, sleep};
 use tracing::{error, info, warn};
 
 pub struct BotEngine<T: TelegramApi + 'static> {
     pub state: Arc<EngineState<T>>,
-    turn_done_notify: Arc<Notify>,
 }
 
 impl<T: TelegramApi + 'static> BotEngine<T> {
@@ -49,7 +48,6 @@ impl<T: TelegramApi + 'static> BotEngine<T> {
     ) -> Arc<Self> {
         Arc::new(Self {
             state: Arc::new(EngineState::new(config, tg, acp, storage, guard, redactor)),
-            turn_done_notify: Arc::new(Notify::new()),
         })
     }
 
@@ -61,9 +59,16 @@ impl<T: TelegramApi + 'static> BotEngine<T> {
         tokio::spawn(async move {
             while let Some(ev) = rx.recv().await {
                 match ev {
-                    AcpEvent::SessionUpdate { session_id, update } => {
+                    AcpEvent::SessionUpdate {
+                        acp_gen,
+                        session_id,
+                        update,
+                    } => {
+                        if acp_gen != state.acp.generation() {
+                            continue;
+                        }
                         state.record_acp_activity().await;
-                        apply_meta_update(&state, &session_id, &update).await;
+                        apply_meta_update(&state, acp_gen, &session_id, &update).await;
                         let tx_opt = {
                             let guard = state.active_turns.lock().await;
                             guard
@@ -75,7 +80,14 @@ impl<T: TelegramApi + 'static> BotEngine<T> {
                             let _ = tx.send(update);
                         }
                     }
-                    AcpEvent::PermissionRequest { rpc_id, params } => {
+                    AcpEvent::PermissionRequest {
+                        acp_gen,
+                        rpc_id,
+                        params,
+                    } => {
+                        if acp_gen != state.acp.generation() {
+                            continue;
+                        }
                         state.record_acp_activity().await;
                         let target = {
                             let turns = state.active_turns.lock().await;
@@ -94,6 +106,11 @@ impl<T: TelegramApi + 'static> BotEngine<T> {
                             }
                         };
                         if let Some((chat_id, thread_key)) = binding_target {
+                            let policy_opt = load_binding(&state, chat_id, thread_key)
+                                .await
+                                .ok()
+                                .map(|b| b.permission_policy);
+                            let full_policy = policy_opt == Some(PermissionPolicy::Full);
                             let is_bridge_mcp = params
                                 .tool_call
                                 .title
@@ -102,14 +119,10 @@ impl<T: TelegramApi + 'static> BotEngine<T> {
                                     .tool_call
                                     .title
                                     .contains("mcp_telegram_bridge_telegram_send_media_group");
-                            let auto_approve = if is_bridge_mcp {
-                                matches!(
-                                    load_binding(&state, chat_id, thread_key).await,
-                                    Ok(b) if b.permission_policy != crate::config::PermissionPolicy::Interactive
-                                )
-                            } else {
-                                false
-                            };
+                            let auto_approve = full_policy
+                                || (is_bridge_mcp
+                                    && policy_opt
+                                        .is_some_and(|p| p != PermissionPolicy::Interactive));
                             if auto_approve {
                                 let option_id = params
                                     .options
@@ -122,17 +135,23 @@ impl<T: TelegramApi + 'static> BotEngine<T> {
                                     .unwrap_or_else(|| "allow".to_owned());
                                 let _ = state
                                     .acp
-                                    .respond_permission(
+                                    .respond_permission_for_gen(
+                                        acp_gen,
                                         rpc_id,
                                         crate::acp::protocol::PermissionOutcome::Selected {
                                             option_id,
                                         },
                                     )
                                     .await;
+                                let audit_kind = if full_policy {
+                                    "auto_approved_full_policy"
+                                } else {
+                                    "auto_approved_mcp_bridge"
+                                };
                                 let _ = state.storage.record_audit(
                                     0,
                                     chat_id,
-                                    "auto_approved_mcp_bridge",
+                                    audit_kind,
                                     &params.tool_call.title,
                                 );
                                 continue;
@@ -147,6 +166,7 @@ impl<T: TelegramApi + 'static> BotEngine<T> {
                                 .present_request(
                                     Arc::clone(&state.tg) as Arc<dyn TelegramApi>,
                                     Arc::clone(&state.acp),
+                                    acp_gen,
                                     rpc_id,
                                     params,
                                     chat_id,
@@ -157,15 +177,21 @@ impl<T: TelegramApi + 'static> BotEngine<T> {
                         } else {
                             let _ = state
                                 .acp
-                                .respond_permission(
+                                .respond_permission_for_gen(
+                                    acp_gen,
                                     rpc_id,
                                     crate::acp::protocol::PermissionOutcome::Cancelled,
                                 )
                                 .await;
                         }
                     }
-                    AcpEvent::ProcessExited { reason } => {
-                        warn!(%reason, "acp process exited");
+                    AcpEvent::ProcessExited { acp_gen, reason } => {
+                        warn!(acp_gen, %reason, "acp process exited");
+                        state.invalidate_sessions_for_gen(acp_gen).await;
+                        state
+                            .permissions
+                            .cancel_for_generation(state.tg.as_ref(), acp_gen)
+                            .await;
                     }
                 }
             }
@@ -643,10 +669,28 @@ impl<T: TelegramApi + 'static> BotEngine<T> {
                 }
             };
             if let Some(msgs) = batch {
+                let err_target = msgs
+                    .first()
+                    .map(|m| (m.chat.id, m.message_thread_id, m.message_id));
                 if let Err(e) = engine.process_message_batch(msgs).await {
-                    error!(error = %e, "ingress batch failed");
+                    let clean = engine.state.redactor.redact(&e.to_string());
+                    error!(error = %clean, "ingress batch failed");
+                    if let Some((cid, tid, mid)) = err_target {
+                        let _ = send_html(
+                            &engine.state,
+                            cid,
+                            tid,
+                            Some(mid),
+                            &format!(
+                                "❌ <b>Message Error:</b>\n<code>{}</code>",
+                                crate::markdown::escape_html(&clean)
+                            ),
+                            None,
+                        )
+                        .await;
+                    }
                 }
-                engine.turn_done_notify.notify_waiters();
+                engine.state.turn_done_notify.notify_waiters();
             }
         });
         Ok(())
@@ -770,9 +814,20 @@ impl<T: TelegramApi + 'static> BotEngine<T> {
                 && let Some(item) = q.iter_mut().find(|i| i.message_id == msg.message_id)
             {
                 item.plain_text = new_text.clone();
-                item.blocks = vec![ContentBlock::Text {
-                    text: new_text.clone(),
-                }];
+                if let Some(ContentBlock::Text { text }) = item
+                    .blocks
+                    .iter_mut()
+                    .find(|b| matches!(b, ContentBlock::Text { .. }))
+                {
+                    *text = new_text.clone();
+                } else {
+                    item.blocks.insert(
+                        0,
+                        ContentBlock::Text {
+                            text: new_text.clone(),
+                        },
+                    );
+                }
                 true
             } else {
                 false
@@ -859,7 +914,21 @@ impl<T: TelegramApi + 'static> BotEngine<T> {
             .map(|m| m.chat.is_group())
             .unwrap_or(false);
 
-        match handle_callback_query(&self.state, &cb).await? {
+        let outcome = match handle_callback_query(&self.state, &cb).await {
+            Ok(o) => o,
+            Err(e) => {
+                let clean = self.state.redactor.redact(&e.to_string());
+                let short: String = clean.chars().take(180).collect();
+                warn!(error = %clean, "callback query failed");
+                let _ = self
+                    .state
+                    .tg
+                    .answer_callback_query(&cb.id, Some(&short), true)
+                    .await;
+                return Ok(());
+            }
+        };
+        match outcome {
             CallbackOutcome::Done => {}
             CallbackOutcome::EnqueuePrompt {
                 chat_id,
@@ -926,6 +995,10 @@ impl<T: TelegramApi + 'static> BotEngine<T> {
         if let Some(turn) = target {
             turn.cancel_requested.store(true, Ordering::SeqCst);
             let _ = self.state.acp.cancel(&turn.session_id).await;
+            self.state
+                .permissions
+                .cancel_for_session(self.state.tg.as_ref(), &self.state.acp, &turn.session_id)
+                .await;
         }
         Ok(())
     }
@@ -1006,14 +1079,14 @@ impl<T: TelegramApi + 'static> BotEngine<T> {
             return;
         };
 
-        let state = Arc::clone(&self.state);
-        let notify = Arc::clone(&self.turn_done_notify);
-        tokio::spawn(async move {
-            run_turn_worker(
-                state, notify, chat_id, thread_id, thread_key, is_group, item,
-            )
-            .await;
-        });
+        spawn_turn_worker(
+            Arc::clone(&self.state),
+            chat_id,
+            thread_id,
+            thread_key,
+            is_group,
+            item,
+        );
     }
 
     pub async fn wait_until_idle(&self, chat_id: i64, thread_key: i64) {
@@ -1049,7 +1122,7 @@ impl<T: TelegramApi + 'static> BotEngine<T> {
             if !active && !queued && !pending {
                 break;
             }
-            self.turn_done_notify.notified().await;
+            self.state.turn_done_notify.notified().await;
         }
     }
 

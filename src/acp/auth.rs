@@ -11,6 +11,7 @@ pub struct LoginSession {
     child: Child,
     stdin: Option<ChildStdin>,
     stdout: ChildStdout,
+    stderr_task: Option<tokio::task::JoinHandle<String>>,
     pub auth_url: String,
 }
 
@@ -30,6 +31,22 @@ impl LoginSession {
         let mut stdout = child.stdout.take().ok_or_else(|| {
             AppError::AcpDisconnected("missing stdout on login process".to_owned())
         })?;
+        let stderr_task = child.stderr.take().map(|mut err_pipe| {
+            tokio::spawn(async move {
+                let mut err_buf = Vec::new();
+                let mut chunk = [0u8; 2048];
+                while let Ok(n) = err_pipe.read(&mut chunk).await {
+                    if n == 0 {
+                        break;
+                    }
+                    if err_buf.len() < 65_536 {
+                        let room = 65_536 - err_buf.len();
+                        err_buf.extend_from_slice(&chunk[..n.min(room)]);
+                    }
+                }
+                String::from_utf8_lossy(&err_buf).into_owned()
+            })
+        });
 
         let mut collected = String::new();
         let mut buf = [0u8; 2048];
@@ -78,6 +95,7 @@ impl LoginSession {
             child,
             stdin,
             stdout,
+            stderr_task,
             auth_url,
         })
     }
@@ -115,10 +133,14 @@ impl LoginSession {
                 message: "login confirmation timed out after 30s".to_owned(),
             })??;
 
-        let mut err_text = String::new();
-        if let Some(mut stderr) = self.child.stderr.take() {
-            let _ = timeout(Duration::from_secs(2), stderr.read_to_string(&mut err_text)).await;
-        }
+        let err_text = if let Some(handle) = self.stderr_task.take() {
+            match timeout(Duration::from_secs(2), handle).await {
+                Ok(Ok(s)) => s,
+                _ => String::new(),
+            }
+        } else {
+            String::new()
+        };
 
         if status.success() {
             let msg = out.trim();
@@ -142,6 +164,9 @@ impl LoginSession {
 
     pub async fn cancel(mut self) {
         let _ = self.child.kill().await;
+        if let Some(h) = self.stderr_task.take() {
+            h.abort();
+        }
     }
 }
 

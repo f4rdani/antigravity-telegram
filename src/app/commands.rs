@@ -273,10 +273,17 @@ pub async fn collect_host_status(
         })
         .unwrap_or_else(|| "n/a".to_owned());
     let mem_line = read_mem_summary().unwrap_or_else(|| "n/a".to_owned());
+    let disk_target = if Path::new(&binding.cwd).exists() {
+        binding.cwd.as_str()
+    } else if Path::new("/data").exists() {
+        "/data"
+    } else {
+        "/"
+    };
     let disk_line = run_host_command(
         Path::new("/"),
         "df",
-        &["-h", "/data"],
+        &["-h", disk_target],
         5,
         &SecretRedactor::default(),
     )
@@ -307,7 +314,7 @@ pub async fn collect_host_status(
         format!("{msg_count}/{msg_limit}")
     };
     format!(
-        "<h3>🖥 Host &amp; ACP Status</h3>        <table bordered striped>        <tr><th>Component</th><th>Value</th></tr>        <tr><td><b>ACP</b></td><td>{}</td></tr>        <tr><td><b>Session</b></td><td><code>{}</code></td></tr>        <tr><td><b>CWD</b></td><td><code>{}</code></td></tr>        <tr><td><b>Model</b></td><td><code>{}</code></td></tr>        <tr><td><b>Effort</b></td><td><code>{}</code></td></tr>        <tr><td><b>Mode / Policy</b></td><td><code>{}</code> · <code>{}</code></td></tr>        <tr><td><b>Cleanup</b></td><td>auto-delete=<code>{}</code> · msgs=<code>{}</code></td></tr>        <tr><td><b>Render</b></td><td>verbose=<code>{}</code> · table=<code>{}</code></td></tr>        <tr><td><b>Ingress</b></td><td><code>{}</code></td></tr>        <tr><td><b>Lease</b></td><td><code>{}</code></td></tr>        <tr><td><b>Load</b></td><td><code>{}</code></td></tr>        <tr><td><b>Memory</b></td><td><code>{}</code></td></tr>        <tr><td><b>Disk /data</b></td><td><code>{}</code></td></tr>        </table>",
+        "<h3>🖥 Host &amp; ACP Status</h3>        <table bordered striped>        <tr><th>Component</th><th>Value</th></tr>        <tr><td><b>ACP</b></td><td>{}</td></tr>        <tr><td><b>Session</b></td><td><code>{}</code></td></tr>        <tr><td><b>CWD</b></td><td><code>{}</code></td></tr>        <tr><td><b>Model</b></td><td><code>{}</code></td></tr>        <tr><td><b>Effort</b></td><td><code>{}</code></td></tr>        <tr><td><b>Mode / Policy</b></td><td><code>{}</code> · <code>{}</code></td></tr>        <tr><td><b>Cleanup</b></td><td>auto-delete=<code>{}</code> · msgs=<code>{}</code></td></tr>        <tr><td><b>Render</b></td><td>verbose=<code>{}</code> · table=<code>{}</code></td></tr>        <tr><td><b>Ingress</b></td><td><code>{}</code></td></tr>        <tr><td><b>Lease</b></td><td><code>{}</code></td></tr>        <tr><td><b>Load</b></td><td><code>{}</code></td></tr>        <tr><td><b>Memory</b></td><td><code>{}</code></td></tr>        <tr><td><b>Disk</b></td><td><code>{}</code></td></tr>        </table>",
         escape_html(&acp_str),
         escape_html(binding.session_id.as_deref().unwrap_or("none")),
         escape_html(&binding.cwd),
