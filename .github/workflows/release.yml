@@ -1,0 +1,98 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to create/update (e.g. v0.1.0)"
+        required: true
+        default: "v0.1.0"
+
+permissions:
+  contents: write
+
+jobs:
+  release-linux-amd64:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install musl toolchain and DejaVu fonts
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools fonts-dejavu-core
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+          components: rustfmt, clippy
+
+      - name: Run quality gate
+        run: ./scripts/check.sh
+
+      - name: Build static musl release binary
+        run: |
+          CC_x86_64_unknown_linux_musl=musl-gcc cargo build --release --target x86_64-unknown-linux-musl
+          strip --strip-unneeded target/x86_64-unknown-linux-musl/release/agy-tg || true
+          file target/x86_64-unknown-linux-musl/release/agy-tg
+          ldd target/x86_64-unknown-linux-musl/release/agy-tg 2>&1 || true
+
+      - name: Package sanitized VPS zip bundle
+        run: |
+          python3 - <<'PY'
+          import os, re, zipfile
+          stage = "deploy/vps"
+          files = ["config.toml.example", "env.example", "agy-tg.service.example", "install.sh", "SETUP_VPS.md"]
+          for fn in files:
+              txt = open(os.path.join(stage, fn), encoding="utf-8").read()
+              assert "\r\n" not in txt, f"CRLF in {fn}"
+              assert not re.search(r"\b\d{8,}:[A-Za-z0-9_-]{20,}\b", txt), f"token regex hit in {fn}"
+
+          bin_path = "target/x86_64-unknown-linux-musl/release/agy-tg"
+          os.chmod(bin_path, 0o755)
+          os.chmod(os.path.join(stage, "install.sh"), 0o755)
+
+          out_zip = "agy-tg-vps-linux-amd64.zip"
+          with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+              zi = zipfile.ZipInfo("agy-tg-vps/agy-tg")
+              zi.external_attr = (0o100755 << 16)
+              zi.compress_type = zipfile.ZIP_DEFLATED
+              zf.writestr(zi, open(bin_path, "rb").read())
+              for fn in files:
+                  fp = os.path.join(stage, fn)
+                  mode = 0o100755 if fn == "install.sh" else 0o100644
+                  zi = zipfile.ZipInfo(f"agy-tg-vps/{fn}")
+                  zi.external_attr = (mode << 16)
+                  zi.compress_type = zipfile.ZIP_DEFLATED
+                  zf.writestr(zi, open(fp, "rb").read())
+          PY
+          sha256sum agy-tg-vps-linux-amd64.zip > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          NOTES=$(cat <<'EON'
+          ## `agy-tg` — Rust Edition 2024 Release
+
+          Static `x86_64-unknown-linux-musl` build of the pure Rust Telegram remote bridge for Google Antigravity CLI (`agy acp`).
+
+          ### Included in `agy-tg-vps-linux-amd64.zip`
+          - `agy-tg` — static-pie linked, stripped Linux `x86_64` release binary
+          - `install.sh` — automated installer (`~/.local/bin`, `~/.config/agy-tg`, `systemd`)
+          - `config.toml.example`, `env.example`, `agy-tg.service.example` — **placeholders only** (no real tokens or user IDs)
+          - `SETUP_VPS.md` — full Linux VPS setup guide
+
+          See `SHA256SUMS.txt` to verify integrity after download.
+          EON
+          )
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" agy-tg-vps-linux-amd64.zip SHA256SUMS.txt --clobber
+          else
+            gh release create "$TAG" agy-tg-vps-linux-amd64.zip SHA256SUMS.txt --title "Release $TAG (Rust)" --notes "$NOTES"
+          fi
