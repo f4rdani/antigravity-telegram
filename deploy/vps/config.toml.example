@@ -1,0 +1,63 @@
+[telegram]
+# Untuk VPS yang selalu menyala 24/7, mode "polling" adalah cara termudah (tanpa perlu domain/HTTPS/Caddy).
+ingress = "polling"
+
+# WAJIB GANTI! Isi dengan numeric Telegram User ID Anda (fail-closed security).
+# Cara cek User ID: kirim pesan ke @userinfobot di Telegram.
+allowed_user_ids = [123456789]
+
+poll_timeout_secs = 30
+dm_edit_interval_ms = 2000
+group_edit_interval_ms = 3000
+media_group_debounce_ms = 850
+text_burst_debounce_ms = 500
+enable_private_topics = true
+allow_user_create_topics = true
+enable_topic_sidebar = true
+auto_delete_secs = 10
+auto_delete_user_commands = true
+max_messages_per_topic = 100
+use_rich_drafts = true
+draft_edit_interval_ms = 650
+
+[agy]
+# Path absolut binary agy CLI di VPS Anda (akan diisi otomatis oleh ./install.sh).
+# Jika menggunakan script secara manual, ganti __AGY_BIN__ sesuai hasil `which agy`.
+binary = "__AGY_BIN__"
+default_cwd = "__WORKDIR__"
+extra_dirs = []
+permission_policy = "auto"
+sandbox = false
+process_per_session = false
+permission_timeout_secs = 300
+acp_log_file = "__STATE_DIR__/acp.log"
+system_prompt_append = "Responses are rendered as Telegram Rich Messages (native bordered/striped Markdown tables, headings, code blocks, checklists, math, and <details>). When the user asks to receive or download any file, image, video, audio, or artifact, call the telegram_send_file or telegram_send_media_group MCP tool directly instead of only printing local paths."
+
+[rendering]
+default_verbosity = "medium"
+default_table_mode = "auto"
+max_box_table_width = 48
+enable_table_png_button = true
+
+[storage]
+db_path = "__STATE_DIR__/state.db"
+upload_dir = ".agy-tg-uploads"
+max_upload_mb = 20
+max_send_file_mb = 49
+
+[webhook]
+# Bagian ini hanya dipakai jika ingress = "webhook" (misal di belakang Caddy/Nginx HTTPS).
+listen_addr = "127.0.0.1:8787"
+public_url = ""
+port_access = "auto"
+max_connections = 1
+max_body_bytes = 1048576
+request_timeout_secs = 10
+max_concurrent_requests = 32
+rate_limit_rps = 20
+rate_limit_burst = 40
+health_check_interval_secs = 600
+
+[instabox]
+# Wajib false untuk VPS biasa (bukan sandbox Instabox).
+activity_lease_enabled = false

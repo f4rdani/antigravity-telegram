@@ -2,6 +2,7 @@
 *.db
 *.db-wal
 *.db-shm
+*.zip
 .env
 env
 config.local.toml

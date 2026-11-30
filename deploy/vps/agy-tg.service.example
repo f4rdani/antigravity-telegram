@@ -1,0 +1,22 @@
+[Unit]
+Description=Antigravity CLI (agy) 1:1 Telegram Remote Bridge
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Untuk system unit (/etc/systemd/system/agy-tg.service), aktifkan User=:
+# User=__USER__
+Environment="PATH=__HOME__/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+EnvironmentFile=__ENV__
+ExecStart=__BIN__ run --config __CONFIG__
+WorkingDirectory=__WORKDIR__
+Restart=on-failure
+RestartSec=3
+KillSignal=SIGTERM
+TimeoutStopSec=20
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target
