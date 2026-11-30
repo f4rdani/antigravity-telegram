@@ -172,7 +172,7 @@ impl ReqwestTelegramApi {
         let http = Client::builder()
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(60))
-            .pool_idle_timeout(Duration::from_secs(30))
+            .pool_idle_timeout(Duration::from_secs(15))
             .tcp_keepalive(Duration::from_secs(20))
             .build()
             .map_err(|e| AppError::TelegramApi {
@@ -275,7 +275,9 @@ impl ReqwestTelegramApi {
             let resp = match self.http.post(&url).json(body).send().await {
                 Ok(r) => r,
                 Err(e) => {
-                    if !transport_retried && is_idempotent_telegram_method(method) {
+                    if !transport_retried
+                        && (is_idempotent_telegram_method(method) || e.is_connect())
+                    {
                         transport_retried = true;
                         warn!(%method, "telegram transport error; retrying once");
                         tokio::time::sleep(Duration::from_millis(250)).await;
@@ -1063,7 +1065,9 @@ fn is_idempotent_telegram_method(method: &str) -> bool {
             | "editMessageReplyMarkup"
             | "editRichMessage"
             | "sendMessageDraft"
+            | "sendRichMessageDraft"
             | "deleteMessage"
+            | "deleteMessages"
             | "setMessageReaction"
     )
 }

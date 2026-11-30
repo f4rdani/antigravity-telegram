@@ -598,6 +598,30 @@ pub async fn execute_smart_compact<T: TelegramApi + 'static>(
     user_msg_id: Option<i64>,
     is_group: bool,
 ) -> Result<(), AppError> {
+    execute_smart_compact_with_hint(
+        state,
+        binding,
+        chat_id,
+        thread_id,
+        thread_key,
+        user_msg_id,
+        is_group,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_smart_compact_with_hint<T: TelegramApi + 'static>(
+    state: &Arc<EngineState<T>>,
+    binding: &mut BindingRecord,
+    chat_id: i64,
+    thread_id: Option<i64>,
+    thread_key: i64,
+    user_msg_id: Option<i64>,
+    is_group: bool,
+    focus_hint: Option<&str>,
+) -> Result<(), AppError> {
     if state
         .active_turns
         .lock()
@@ -660,6 +684,7 @@ pub async fn execute_smart_compact<T: TelegramApi + 'static>(
         thread_id,
         thread_key,
         user_msg_id,
+        focus_hint,
     )
     .await;
     worker_guard.disarm();
@@ -667,6 +692,7 @@ pub async fn execute_smart_compact<T: TelegramApi + 'static>(
     res
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_compact_inner<T: TelegramApi + 'static>(
     state: &Arc<EngineState<T>>,
     binding: &mut BindingRecord,
@@ -675,6 +701,7 @@ async fn run_compact_inner<T: TelegramApi + 'static>(
     thread_id: Option<i64>,
     thread_key: i64,
     user_msg_id: Option<i64>,
+    focus_hint: Option<&str>,
 ) -> Result<(), AppError> {
     let (old_used, old_size, old_model, old_effort, old_mode) = {
         let guard = state.sessions.lock().await;
@@ -710,10 +737,16 @@ async fn run_compact_inner<T: TelegramApi + 'static>(
             .storage
             .record_topic_message(chat_id, thread_key, status_msg_id, "assistant", true);
 
-    let compact_prompt = "[COMPACT REQUEST] Summarize this conversation into a concise, structured handoff note (under 1000 words) covering: 1. Goal & requirements, 2. Key decisions & constraints, 3. Completed edits/commands with exact file paths, 4. Open issues & next steps. Output ONLY the handoff summary.";
+    let compact_prompt = match focus_hint.map(str::trim).filter(|h| !h.is_empty()) {
+        Some(hint) => format!(
+            "[COMPACT REQUEST] Summarize this conversation into a concise, structured handoff note (under 1000 words) covering: 1. Goal & requirements, 2. Key decisions & constraints, 3. Completed edits/commands with exact file paths, 4. Open issues & next steps. Prioritize: {hint}. Output ONLY the handoff summary."
+        ),
+        None => "[COMPACT REQUEST] Summarize this conversation into a concise, structured handoff note (under 1000 words) covering: 1. Goal & requirements, 2. Key decisions & constraints, 3. Completed edits/commands with exact file paths, 4. Open issues & next steps. Output ONLY the handoff summary.".to_owned(),
+    };
     let (active_sid, summary) = match ensure_session_for_binding(state, binding).await {
         Ok(sid) => {
-            let first = collect_prompt_text(state, chat_id, thread_key, &sid, compact_prompt).await;
+            let first =
+                collect_prompt_text(state, chat_id, thread_key, &sid, &compact_prompt).await;
             match first {
                 Err(e) if e.is_retryable_session_error() => {
                     state.evict_session(&sid).await;
@@ -724,7 +757,7 @@ async fn run_compact_inner<T: TelegramApi + 'static>(
                                 chat_id,
                                 thread_key,
                                 &sid2,
-                                compact_prompt,
+                                &compact_prompt,
                             )
                             .await;
                             (sid2, second)

@@ -13,7 +13,7 @@ use crate::app::ephemeral::{
 };
 use crate::app::settings::{
     apply_topic_delete, apply_topic_rename, build_settings_home, build_topics_dashboard,
-    execute_smart_compact, render_autodel_rows, render_msglimit_rows,
+    execute_smart_compact_with_hint, render_autodel_rows, render_msglimit_rows,
 };
 use crate::app::state::{AwaitingRename, EngineState};
 use crate::config::{PermissionPolicy, TableMode, Verbosity};
@@ -215,17 +215,8 @@ pub async fn handle_bridge_command<T: TelegramApi + 'static>(
             Ok(CommandDispatch::Handled)
         }
         "compact" => {
-            let has_native =
-                has_native_command(state, binding.session_id.as_deref(), "compact").await;
-            if has_native {
-                let line = if args.is_empty() {
-                    "/compact".to_owned()
-                } else {
-                    format!("/compact {args}")
-                };
-                return Ok(CommandDispatch::ForwardToAgy(line));
-            }
-            execute_smart_compact(
+            let hint = (!args.trim().is_empty()).then_some(args.trim());
+            execute_smart_compact_with_hint(
                 state,
                 &mut binding,
                 chat_id,
@@ -233,6 +224,7 @@ pub async fn handle_bridge_command<T: TelegramApi + 'static>(
                 thread_key,
                 Some(msg.message_id),
                 msg.chat.is_group(),
+                hint,
             )
             .await?;
             Ok(CommandDispatch::Handled)
@@ -463,7 +455,25 @@ pub async fn handle_bridge_command<T: TelegramApi + 'static>(
                 _ => "mode",
             };
             if !args.is_empty() {
-                match set_session_config_with_recovery(state, &mut binding, config_id, args).await {
+                let resolved_val = match resolve_config_arg(state, &mut binding, config_id, args)
+                    .await
+                {
+                    Ok(v) => v,
+                    Err(AppError::AuthRequired) => {
+                        send_auth_required_card(state, chat_id, thread_id, Some(msg.message_id))
+                            .await?;
+                        return Ok(CommandDispatch::Handled);
+                    }
+                    Err(e) => return Err(e),
+                };
+                match set_session_config_with_recovery(
+                    state,
+                    &mut binding,
+                    config_id,
+                    &resolved_val,
+                )
+                .await
+                {
                     Ok(_) => {}
                     Err(AppError::AuthRequired) => {
                         send_auth_required_card(state, chat_id, thread_id, Some(msg.message_id))
@@ -480,7 +490,7 @@ pub async fn handle_bridge_command<T: TelegramApi + 'static>(
                     Some(msg.message_id),
                     &format!(
                         "✅ Set <code>{config_id}</code> → <code>{}</code>",
-                        escape_html(args)
+                        escape_html(&resolved_val)
                     ),
                     None,
                     EphemeralKind::Confirmation,
@@ -1019,21 +1029,39 @@ pub async fn handle_bridge_command<T: TelegramApi + 'static>(
             Ok(CommandDispatch::Handled)
         }
         "deltopic" => {
-            let Some(tid) = thread_id else {
+            if let Some(tid) = thread_id {
+                let _ = state.tg.delete_message(chat_id, msg.message_id).await;
+                apply_topic_delete(state, chat_id, tid, user_id).await?;
+                return Ok(CommandDispatch::Handled);
+            }
+            if let Ok(target_tid) = args.trim().parse::<i64>()
+                && target_tid > 0
+            {
+                apply_topic_delete(state, chat_id, target_tid, user_id).await?;
                 send_ephemeral_html(
                     state,
                     &binding,
                     chat_id,
                     thread_id,
                     Some(msg.message_id),
-                    "ℹ️ Run <code>/deltopic</code> inside a project topic to delete it.",
+                    &format!("🗑 Topic #<code>{target_tid}</code> deleted."),
                     None,
-                    EphemeralKind::ReadOnlyCard,
+                    EphemeralKind::Confirmation,
                 )
                 .await?;
                 return Ok(CommandDispatch::Handled);
-            };
-            apply_topic_delete(state, chat_id, tid, user_id).await?;
+            }
+            send_ephemeral_html(
+                state,
+                &binding,
+                chat_id,
+                thread_id,
+                Some(msg.message_id),
+                "ℹ️ Run <code>/deltopic</code> inside a project topic to delete it, or <code>/deltopic &lt;thread_id&gt;</code> from General.",
+                None,
+                EphemeralKind::ReadOnlyCard,
+            )
+            .await?;
             Ok(CommandDispatch::Handled)
         }
         "file" => {
@@ -1269,28 +1297,53 @@ pub async fn handle_bridge_command<T: TelegramApi + 'static>(
     }
 }
 
-async fn has_native_command<T>(
+async fn resolve_config_arg<T: TelegramApi + 'static>(
     state: &EngineState<T>,
-    session_id: Option<&str>,
-    target: &str,
-) -> bool {
-    if let Some(sid) = session_id {
-        let guard = state.sessions.lock().await;
-        if let Some(meta) = guard.get(sid)
-            && meta
-                .available_commands
-                .iter()
-                .any(|c| normalize_tg_command_name(&c.name) == target || c.name == target)
-        {
-            return true;
-        }
+    binding: &mut crate::storage::BindingRecord,
+    config_id: &str,
+    raw_arg: &str,
+) -> Result<String, AppError> {
+    let trimmed = raw_arg.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
     }
-    state
-        .known_agy_commands
-        .lock()
-        .await
+    let sid = ensure_session_for_binding(state, binding).await?;
+    let opt = {
+        let guard = state.sessions.lock().await;
+        guard
+            .get(&sid)
+            .and_then(|m| m.config_options.iter().find(|o| o.id == config_id).cloned())
+    };
+    let Some(opt) = opt else {
+        return Ok(trimmed.to_owned());
+    };
+    if let Some(c) = opt
+        .options
         .iter()
-        .any(|c| normalize_tg_command_name(&c.name) == target || c.name == target)
+        .find(|c| c.value.eq_ignore_ascii_case(trimmed) || c.name.eq_ignore_ascii_case(trimmed))
+    {
+        return Ok(c.value.clone());
+    }
+    if let Ok(idx) = trimmed.parse::<usize>()
+        && idx >= 1
+        && idx <= opt.options.len()
+    {
+        return Ok(opt.options[idx - 1].value.clone());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let matches: Vec<&str> = opt
+        .options
+        .iter()
+        .filter(|c| {
+            c.value.to_ascii_lowercase().contains(&lower)
+                || c.name.to_ascii_lowercase().contains(&lower)
+        })
+        .map(|c| c.value.as_str())
+        .collect();
+    if matches.len() == 1 {
+        return Ok(matches[0].to_owned());
+    }
+    Ok(trimmed.to_owned())
 }
 
 fn parse_autodelete_arg(raw: &str) -> Result<u64, AppError> {

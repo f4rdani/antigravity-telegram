@@ -60,7 +60,22 @@ impl SessionMeta {
                 _ => {}
             }
         }
-        self.config_options = opts;
+        if self.config_options.is_empty() {
+            self.config_options = opts;
+        } else {
+            for new_opt in opts {
+                if let Some(prev) = self.config_options.iter_mut().find(|o| o.id == new_opt.id) {
+                    let keep_prev_choices = new_opt.options.len() <= 1 && prev.options.len() > 1;
+                    if keep_prev_choices {
+                        prev.current_value = new_opt.current_value;
+                    } else {
+                        *prev = new_opt;
+                    }
+                } else {
+                    self.config_options.push(new_opt);
+                }
+            }
+        }
     }
 
     pub fn display_model(&self) -> &str {

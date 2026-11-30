@@ -553,8 +553,8 @@ for line in sys.stdin:
             c.setdefault("persisted_sessions", []).append(sid)
             write_ctrl(c)
         loaded_sessions.add(sid)
-        send({{"jsonrpc":"2.0","id":mid,"result":{{"sessionId":sid,"models":{{"availableModels":[{{"modelId":"gemini-4-neon-xhigh","name":"Gemini 4 Neon"}}],"currentModelId":"gemini-4-neon-xhigh"}},"modes":{{"currentModeId":"auto","availableModes":[{{"id":"auto","name":"Auto","description":"Auto"}}]}},"configOptions":[{{"id":"mode","name":"Mode","category":"mode","type":"select","currentValue":"auto","options":[{{"value":"auto","name":"Auto"}},{{"value":"default","name":"Default"}}]}}]}}}})
-        send({{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":sid,"update":{{"sessionUpdate":"available_commands_update","availableCommands":[{{"name":"grill-me","description":"Interview"}}]}}}}}})
+        send({{"jsonrpc":"2.0","id":mid,"result":{{"sessionId":sid,"models":{{"availableModels":[{{"modelId":"gemini-4-neon-xhigh","name":"Gemini 4 Neon"}},{{"modelId":"gemini-3.8-flash","name":"Gemini 3.8 Flash"}}],"currentModelId":"gemini-4-neon-xhigh"}},"modes":{{"currentModeId":"auto","availableModes":[{{"id":"auto","name":"Auto","description":"Auto"}}]}},"configOptions":[{{"id":"model","name":"Model","category":"model","type":"select","currentValue":"gemini-4-neon-xhigh","options":[{{"value":"gemini-4-neon-xhigh","name":"Gemini 4 Neon"}},{{"value":"gemini-3.8-flash","name":"Gemini 3.8 Flash"}}]}},{{"id":"mode","name":"Mode","category":"mode","type":"select","currentValue":"auto","options":[{{"value":"auto","name":"Auto"}},{{"value":"default","name":"Default"}}]}}]}}}})
+        send({{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":sid,"update":{{"sessionUpdate":"available_commands_update","availableCommands":[{{"name":"compact","description":"Compact"}},{{"name":"grill-me","description":"Interview"}}]}}}}}})
     elif method in ("session/resume", "session/load"):
         sid = params.get("sessionId", "")
         with ctrl_lock:
@@ -1366,5 +1366,117 @@ async fn test_reg_7_vps_ipc_blocks_custom_config_dir_and_acp_log() {
     assert!(r_ok.ok);
 
     ipc_handle.abort();
+    env.acp.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_reg_14_compact_overrides_native_model_fuzzy_deltopic_and_audit_menu() {
+    let cmds = agy_tg::app::commands::build_bot_commands(&[]);
+    assert!(cmds.iter().any(|c| c.command == "audit"));
+
+    let env = setup_strict_env("reg14").await;
+
+    env.engine
+        .handle_update(Update {
+            update_id: 1,
+            message: Some(user_msg(10, 500, 111, None, "seed")),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    env.engine.wait_until_idle(500, 0).await;
+
+    env.tg.clear().await;
+    env.engine
+        .handle_update(Update {
+            update_id: 2,
+            message: Some(user_msg(11, 500, 111, None, "/model 2")),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    env.engine
+        .handle_update(Update {
+            update_id: 3,
+            message: Some(user_msg(12, 500, 111, None, "/model neon")),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let model_texts = all_texts(&env.tg.snapshot().await);
+    assert!(
+        model_texts
+            .iter()
+            .any(|t| t.contains("Set <code>model</code> → <code>gemini-3.8-flash</code>"))
+    );
+    assert!(
+        model_texts
+            .iter()
+            .any(|t| t.contains("Set <code>model</code> → <code>gemini-4-neon-xhigh</code>"))
+    );
+
+    env.tg.clear().await;
+    env.engine
+        .handle_update(Update {
+            update_id: 4,
+            message: Some(user_msg(13, 500, 111, None, "/compact focus on auth")),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let compact_texts = all_texts(&env.tg.snapshot().await);
+    assert!(
+        compact_texts
+            .iter()
+            .any(|t| t.contains("Context compacted"))
+    );
+    let rpcs = fs::read_to_string(&env.rpc_log).unwrap();
+    assert!(rpcs.contains("Prioritize: focus on auth."));
+
+    env.tg.clear().await;
+    env.engine
+        .handle_update(Update {
+            update_id: 5,
+            message: Some(user_msg(14, 500, 111, Some(777), "/deltopic")),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let actions = env.tg.snapshot().await;
+    assert!(actions.iter().any(|a| matches!(
+        a,
+        RecAction::DeleteMessage {
+            chat_id: 500,
+            message_id: 14,
+        }
+    )));
+
+    env.tg.clear().await;
+    env.engine
+        .handle_update(Update {
+            update_id: 6,
+            message: Some(user_msg(15, 500, 111, None, "/deltopic 888")),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let del_texts = all_texts(&env.tg.snapshot().await);
+    assert!(
+        del_texts
+            .iter()
+            .any(|t| t.contains("Topic #<code>888</code> deleted"))
+    );
+    let audits = env.engine.state.storage.recent_audit(10).unwrap();
+    assert!(
+        audits
+            .iter()
+            .any(|a| a.event_type == "project_topic_delete" && a.detail == "thread=777")
+    );
+    assert!(
+        audits
+            .iter()
+            .any(|a| a.event_type == "project_topic_delete" && a.detail == "thread=888")
+    );
+
     env.acp.shutdown().await;
 }
